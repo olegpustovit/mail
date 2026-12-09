@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -218,7 +219,20 @@ func newHandler(service *auth.Service, state *mailsync.Service, identity *auth.I
 		}
 		return mailmcp.Dependencies{}, errors.New("mail sync is unavailable")
 	}
-	server := mailmcp.New(resolve, version)
+	server := mailmcp.NewWithAccounts(mcpAccountResolver{service: service, open: func(ctx context.Context, box auth.Mailbox) (mailmcp.Dependencies, error) {
+		if state == nil {
+			return mailmcp.Dependencies{}, errors.New("mail sync is unavailable")
+		}
+		actor, _ := ctx.Value(actorKey{}).(string)
+		mailbox, err := state.Mailbox(ctx, box.Scope, actor)
+		if err != nil {
+			return mailmcp.Dependencies{}, err
+		}
+		if !strings.EqualFold(mailbox.Address(), box.Address) {
+			return mailmcp.Dependencies{}, errors.New("mailbox account changed; use list_mailboxes to refresh connected addresses")
+		}
+		return mailmcp.Dependencies{IMAP: mailbox, SMTP: mailbox}, nil
+	}}, version)
 	var browserMail http.Handler = mailhttp.New(resolve, service.Config.BaseURL, state, requestMailboxScope, authHandler.Session)
 	if state != nil {
 		browserMail = bindBrowserMailbox(service, browserMail)

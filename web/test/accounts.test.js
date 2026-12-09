@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {normalizeAccount,offlineAccount,rememberMailboxes,replicaName,selectedMailbox,selectMailbox} from '../src/accounts.js'
+import {ALL_MAILBOXES,defaultScope,mailboxKey,mailboxLabel,providerTag,selectScope,normalizeAccount,offlineAccount,rememberMailboxes,replicaName,selectedMailbox,selectMailbox} from '../src/accounts.js'
 import {connectView,mailView} from '../src/views.js'
 
 const email='owner@example.com',icloud={address:'person@icloud.com',provider:'icloud'},gmail={address:'person@work.example',provider:'gmail',id:'generation-1'}
@@ -50,4 +50,41 @@ test('Gmail linking accepts Workspace addresses and Account settings list both p
   assert.match(html,/data-a="switch-mailbox:person@icloud.com"/)
   assert.match(html,/person@work.example.*aria-current="true">ACTIVE/)
   assert.match(html,/Unlink Gmail/)
+})
+
+test('mailbox labels disambiguate mailboxes of the same provider',()=>{
+  const alias={...gmail,address:'sales@work.example'},sameLocal={...gmail,address:'person@gmail.com'}
+  assert.equal(mailboxKey(null),'')
+  assert.equal(mailboxKey(icloud),icloud.address)
+  assert.equal(mailboxKey(gmail),'person@work.example:generation-1')
+  assert.equal(providerTag('fastmail'),'FASTMAIL')
+  assert.equal(providerTag(),'MAIL')
+  assert.equal(mailboxLabel(gmail,[icloud,gmail]),'GMAIL')
+  assert.equal(mailboxLabel(icloud,[icloud,gmail]),'ICLOUD')
+  assert.equal(mailboxLabel(alias,[gmail,alias]),'sales')
+  assert.equal(mailboxLabel(gmail,[gmail,sameLocal]),gmail.address)
+})
+
+test('scope selection respects explicit addresses and legacy tab selections',()=>{
+  const tab=storage(),store=storage(),boxes=[icloud,gmail]
+  assert.equal(defaultScope(boxes,null),ALL_MAILBOXES)
+  assert.equal(defaultScope([gmail],null),gmail.address)
+  assert.equal(defaultScope([],null),'')
+  assert.equal(defaultScope(boxes,{email,address:gmail.address}),gmail.address)
+  assert.equal(defaultScope(boxes,null,'gone@example.com'),icloud.address)
+  selectScope(tab,email,ALL_MAILBOXES,gmail)
+  const all=selectedMailbox(tab)
+  assert.deepEqual(all,{email,scope:'all',address:gmail.address,id:gmail.id})
+  assert.equal(defaultScope(boxes,all),ALL_MAILBOXES)
+  assert.equal(defaultScope(boxes,all,icloud.address),icloud.address)
+  rememberMailboxes(store,email,boxes)
+  assert.equal(offlineAccount(store,all).mailbox.address,gmail.address)
+  selectScope(tab,email,ALL_MAILBOXES)
+  assert.deepEqual(selectedMailbox(tab),{email,scope:'all',address:'',id:''})
+  assert.equal(offlineAccount(store,selectedMailbox(tab)).mailbox.address,icloud.address)
+  selectMailbox(tab,email,ALL_MAILBOXES)
+  assert.deepEqual(selectedMailbox(tab),{email,scope:'all',address:'all'})
+  assert.equal(offlineAccount(store,selectedMailbox(tab),ALL_MAILBOXES).mailbox.address,icloud.address)
+  selectMailbox(tab,email,gmail.address,gmail.id)
+  assert.deepEqual(selectedMailbox(tab),{email,scope:'single',address:gmail.address,id:gmail.id})
 })

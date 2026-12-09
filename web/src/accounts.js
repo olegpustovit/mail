@@ -1,4 +1,15 @@
 export const providers={icloud:'iCloud',gmail:'Gmail'}
+export const ALL_MAILBOXES='all'
+export const mailboxKey=mailbox=>mailbox?mailbox.address+(mailbox.id?':'+mailbox.id:''):''
+export const providerTag=provider=>(provider||'MAIL').toUpperCase()
+
+export function mailboxLabel(mailbox,mailboxes=[]){
+  if(!mailbox?.address)return providerTag(mailbox?.provider)
+  const peers=mailboxes.filter(item=>item.provider===mailbox.provider&&!sameMailbox(item,mailbox))
+  if(!peers.length)return providerTag(mailbox.provider)
+  const local=mailbox.address.split('@')[0]
+  return peers.some(item=>item.address.split('@')[0]===local)?mailbox.address:local
+}
 
 export function activeMailbox(account){
   if(!account||account.connected===false)return null
@@ -40,7 +51,17 @@ export function selectedMailbox(tab){
 }
 
 export function selectMailbox(tab,email,address,id){
-  tab.setItem(tabKey,JSON.stringify({email,address,id}))
+  tab.setItem(tabKey,JSON.stringify({email,scope:address===ALL_MAILBOXES?ALL_MAILBOXES:'single',address,id}))
+}
+
+export function selectScope(tab,email,scope,mailbox){
+  tab.setItem(tabKey,JSON.stringify({email,scope,address:mailbox?.address||'',id:mailbox?.id||''}))
+}
+
+export function defaultScope(mailboxes,selection,wantedAddress){
+  if(!wantedAddress&&(selection?.scope===ALL_MAILBOXES||(!selection&&mailboxes.length>1)))return ALL_MAILBOXES
+  const wanted=wantedAddress||selection?.address
+  return mailboxes.find(mailbox=>mailbox.address===wanted)?.address||mailboxes[0]?.address||''
 }
 
 export function rememberMailboxes(store,email,mailboxes){
@@ -55,7 +76,8 @@ export function offlineAccount(store,selection,address){
   const email=selection?.email||lastOwner
   if(email){
     const mailboxes=parse(store.getItem(mailboxCacheKey(email)))||[]
-    const wanted=address||selection?.address||(!selection?mailboxes[0]?.address:null)
+    const all=address===ALL_MAILBOXES||(!address&&selection?.scope===ALL_MAILBOXES)
+    const wanted=all?(selection?.address&&selection.address!==ALL_MAILBOXES?selection.address:mailboxes[0]?.address):address||selection?.address||(!selection?mailboxes[0]?.address:null)
     const mailbox=mailboxes.find(item=>item.address===wanted&&(wanted!==selection?.address||sameMailbox(item,selection)))
     if(mailbox)return {email,mailbox,mailboxes,connected:true}
   }

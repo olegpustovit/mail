@@ -2,33 +2,53 @@ import {editableRule} from './rules.js'
 import {wantsNotification} from './notifications.js'
 import {keyBindings,keyStroke,bindingConflict} from './keyboard.js'
 import './style.css'
-import { request, setOwner, getAccount, saveMailbox, removeMailbox, downloadAttachment, attachmentBlob, proxyImage } from './api.js'
+import { request, setOwner, getAccount, saveMailbox, removeMailbox, downloadAttachment, attachmentBlob, proxyImage, requestForMailbox } from './api.js'
 import {winOp,unmax,layout,shouldSnap,clampGeo,loadWins,saveWins,WINS} from './windows.js'
-import { authView, connectView, syncView, mailView, messageRows, paintSelection, paletteItems } from './views.js'
+import { authView, connectView, syncView, mailView, messageRows, paintSelection, paletteItems, current, visible } from './views.js'
 import {revealRow} from './list-window.js'
 import {readerFonts} from './reader-fonts.js'
 import {startupWindow} from './startup-window.js'
-import { current, message, visible, targetFolder, role, COLORS, rebase, recipients,replyRecipients,snoozeOptions,unsubscribeLinks,searchTokens } from './model.js'
+import { message, targetFolderFor, role, SYSTEM_FOLDERS, COLORS, rebase, recipients,replyRecipients,snoozeOptions,unsubscribeLinks,searchTokens } from './model.js'
 import { W, prog, esc } from './design.js'
-import { openReplica } from './replica/client.js'
+import {createReplicaPool} from './replica/pool.js'
 import {safeRichHTML} from './rich-text.js'
 import {morph} from './morph.js'
 import {sizeEmailFrame} from './email-frame.js'
-import {forgetMailboxes,mailboxCacheKey,normalizeAccount,offlineAccount,rememberMailboxes,replicaName,sameMailbox,selectedMailbox,selectMailbox} from './accounts.js'
+import {ALL_MAILBOXES,defaultScope,forgetMailboxes,mailboxCacheKey,mailboxKey,normalizeAccount,offlineAccount,rememberMailboxes,sameMailbox,selectedMailbox,selectScope} from './accounts.js'
 
 const root=document.getElementById('root')
 root.addEventListener('load',event=>{if(event.target.matches?.('.email-frame'))sizeEmailFrame(event.target)},true)
 const params=new URLSearchParams(location.search)
-const s={account:null,linkEmail:'',linkProvider:'icloud',linkError:'',busy:false,error:'',notice:'',view:'mail',tab:'account',folder:'inbox',folders:[],msgs:[],total:0,counts:{},prefs:{},bodies:{},cur:0,picked:[],filter:'all',search:'',q:'',focus:'list',overlay:null,pal:'',palI:0,pickI:0,pickQuery:'',chord:null,compose:null,draft:null,draftStatus:'',loading:false,sending:false,bodyError:'',pending:0,offline:!navigator.onLine,...loadWins(),desktop:matchMedia('(min-width:761px)').matches,mobilePane:'list',signal:localStorage.getItem('mail.signal')==='true',theme:localStorage.getItem('mail.theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}
-let replica=null,replicaAccount=''
+const s={account:null,scope:'',perMailbox:[],linkEmail:'',linkProvider:'icloud',linkError:'',busy:false,error:'',notice:'',view:'mail',tab:'account',folder:'inbox',folders:[],msgs:[],total:0,counts:{},prefs:{},bodies:{},cur:0,picked:[],filter:'all',search:'',q:'',focus:'list',overlay:null,pal:'',palI:0,pickI:0,pickQuery:'',chord:null,compose:null,draft:null,draftStatus:'',loading:false,sending:false,bodyError:'',pending:0,offline:!navigator.onLine,...loadWins(),desktop:matchMedia('(min-width:761px)').matches,mobilePane:'list',signal:localStorage.getItem('mail.signal')==='true',theme:localStorage.getItem('mail.theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}
+const pool=createReplicaPool()
+const activeEntry=()=>pool.forAddress(s.account?.mailbox?.address)
+const activeClient=()=>activeEntry()?.client
+const entryFor=mail=>pool.get(mail?.mailboxKey)||(!mail?.mailboxKey?activeEntry():undefined)
+const clientFor=mail=>entryFor(mail)?.client
+const mailboxFor=mail=>entryFor(mail)?.mailbox
+const binding=entry=>({mailbox:entry.mailbox.address,mailboxId:entry.mailbox.id,mailboxKey:entry.mailboxKey})
+const settingsEntry=()=>pool.forAddress(s.settingsMailbox)||activeEntry()
+const perMailboxTab=()=>s.view==='settings'&&['identities','rules','notifications'].includes(s.tab)
+const settingPrefs=()=>settingsEntry()?.prefs||{}
+const settingsRequest=(path,options)=>requestForMailbox(settingsEntry().mailbox,path,options)
+const destination=(entry,name)=>targetFolderFor(entry?.folderInfo,entry?.folders||[],name)
+const usePrefs=prefs=>{s.prefs=prefs;s.theme=prefs.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):prefs.theme||s.theme;s.signal=!!prefs.signal}
+const persistDraft=(draft=s.draft)=>draft&&clientFor(draft)?.call('put',{store:'drafts',key:'current',value:draft})
+const report=err=>say(errorText(err),true)
+const receive=event=>onReplicaEvent(event).catch(report)
+let scopeRevision=0
 let folderGeneration=0, toastTimer, countdownTimer, chordTimer, draftTimer,searchTimer
-let undoStack=[]
+let actionWrites=Promise.resolve()
+function writeActions(write){
+  const saved=actionWrites.then(write)
+  actionWrites=saved.catch(()=>{})
+  return saved
+}
 let rulePreviewTimer
 let savingDraft=false, draftRevision=0
 // Every keystroke is already saved locally; each server draft save is an APPEND plus a delete and a Drafts reconcile.
 const DRAFT_SAVE_DELAY=30000
 let bodyRequests=new Map(),bodyRevision=0
-const inflightTransactions=new Map()
 let renderedOverlay,renderedCompose,renderedToast,pointerBusy=false,drawPending=false
 let listFrame
 root.addEventListener('scroll',event=>{
@@ -60,7 +80,14 @@ function draw() {
   let richOffset=null
   if(richSelection&&focus.contains(richSelection.startContainer)){const range=richSelection.cloneRange();range.selectNodeContents(focus);range.setEnd(richSelection.startContainer,richSelection.startOffset);richOffset=range.toString().length}
   const scrolls=[...root.querySelectorAll('.rows,.rc,.sc .wb')].map(el=>[el.className,el.scrollTop])
-  morph(root,s.account===null?`<main class="loading-screen dots">${W('SYSTEM_STATUS',`<div class="form-grid"><div class="disp">${s.error?'CONNECTION: FAILED':'LOADING_ACCOUNT'}</div>${s.error?`<div role="alert">${esc(s.error)}</div><button class="btn" data-a="retry-start">TRY AGAIN</button>`:prog(0)}</div>`,{on:1,cls:'pop',noctl:true})}</main>`:s.account===false?authView(s):!s.account.connected||s.view==='link'?connectView(s):s.sync&&!s.enteredInbox&&(!s.sync.ready||s.sync.phase==='importing')?syncView(s):mailView(s))
+  s.mailboxPrefs=new Map(pool.entries().map(entry=>[entry.mailboxKey,entry.prefs]))
+  const moveEntry=entryFor(current(s))
+  s.settingsData=settingsEntry();s.moveMailbox=moveEntry?.mailbox.address;s.moveFolders=moveEntry?.folders||[]
+  s.fromOptions=s.draft?pool.entries().flatMap(entry=>{
+    const primary=entry.prefs.identities?.find(identity=>identity.address===entry.mailbox.address)
+    return [{...primary,address:entry.mailbox.address},...(entry.prefs.identities||[]).filter(identity=>identity.address!==entry.mailbox.address)].map(identity=>({...identity,mailbox:entry.mailbox,value:JSON.stringify([entry.mailboxKey,identity.address])}))
+  }):[]
+  morph(root,s.account===null?`<main class="loading-screen dots">${W('SYSTEM_STATUS',`<div class="form-grid"><div class="disp">${s.error?'CONNECTION: FAILED':'LOADING_ACCOUNT'}</div>${s.error?`<div role="alert">${esc(s.error)}</div><button class="btn" data-a="retry-start">TRY AGAIN</button>`:prog(0)}</div>`,{on:1,cls:'pop',noctl:true})}</main>`:s.account===false?authView(s):!s.account.connected||s.view==='link'?connectView(s):s.sync&&!s.enteredInbox&&s.scope!==ALL_MAILBOXES&&s.sync.phase!=='auth_failed'&&(!s.sync.ready||s.sync.phase==='importing')?syncView(s):mailView(s))
   if(renderedOverlay===s.overlay)root.querySelectorAll('.ov:not(.compose)').forEach(el=>el.classList.remove('m-open'))
   if(renderedCompose===s.compose)root.querySelector('.compose')?.classList.remove('m-open')
   if(renderedToast===s.toast)root.querySelector('.toast')?.classList.remove('m-toast')
@@ -86,7 +113,7 @@ function say(text,error=false,undo=false) {clearTimeout(toastTimer);clearInterva
 function queuedSend(job){
  const remaining=Date.parse(job.sendAt)-Date.now()
  say(remaining>31000?'MESSAGE SCHEDULED // '+new Date(job.sendAt).toLocaleString():'MESSAGE QUEUED ON SERVER')
- s.toast.cancelSend=job.id
+ s.toast.cancelSend=job.actionId;s.toast.sendJob=job
  if(remaining>0&&remaining<=31000){
   s.toast.sendAt=job.sendAt;s.toast.duration=remaining
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>say('DELIVERY STARTING // CHECK OUTBOX'),remaining)
@@ -99,9 +126,9 @@ function errorText(err) {
 }
 async function start() {
   s.error='';draw()
-  const selection=selectedMailbox(sessionStorage),wanted=params.get('account')||selection?.address
+  const selection=selectedMailbox(sessionStorage),wanted=params.get('account'),preferred=wanted||selection?.address
   let account,offline=false
-  try{account=normalizeAccount(await getAccount(wanted))}
+  try{account=normalizeAccount(await getAccount(preferred===ALL_MAILBOXES?'':preferred))}
   catch(err){
     if(!err.status||err.status>=500){account=offlineAccount(localStorage,selection,wanted);offline=!!account}
     if(!account){
@@ -110,176 +137,274 @@ async function start() {
       draw();return
     }
   }
-  s.account=account;s.offline=offline||!navigator.onLine
-  setOwner(account.email,account.mailbox?.address,account.mailbox?.id)
-  selectMailbox(sessionStorage,account.email,account.mailbox?.address||'',account.mailbox?.id)
+  s.offline=offline||!navigator.onLine
   if(!offline)rememberMailboxes(localStorage,account.email,account.mailboxes)
-  try{
-    if(account.connected){
-      await initReplica()
-      if(offline)await loadFolders()
-      else await Promise.all([loadFolders(),loadPreferences(),loadOutbox(),loadNotifications(true),loadOperations()])
-    }
-  }catch(err){s.error=errorText(err)}
+  const saved=selection?.email===account.email?selection:null
+  await useAccount(account,wanted===ALL_MAILBOXES?ALL_MAILBOXES:defaultScope(account.mailboxes,saved,wanted),{startup:true,offline})
+}
+function clearAccountParam(){
+  if(!params.has('account'))return
+  params.delete('account')
+  const url=new URL(location.href);url.searchParams.delete('account');history.replaceState(null,'',url)
+}
+function setScope(scope){
+  const {email,mailboxes}=s.account
+  s.scope=mailboxes.length>1&&scope===ALL_MAILBOXES?scope:defaultScope(mailboxes,null,scope)
+  const mailbox=mailboxes.find(box=>box.address===s.scope)||mailboxes[0]||null
+  s.account={...s.account,mailbox}
+  s.settingsMailbox=mailbox?.address||''
+  setOwner(email,mailbox?.address,mailbox?.id)
+  selectScope(sessionStorage,email,s.scope,mailbox)
+}
+async function useAccount(account,scope,{startup=false,offline=false}={}){
+  const changedOwner=s.account?.email!==account.email
+  s.account=account
+  if(changedOwner){s.enteredInbox=false;s.perMailbox=[];s.bodies={}}
+  setScope(scope)
+  pool.sync(s.account,receive)
+  if(!account.connected){resetScope();s.linkMode='';s.linkEmail='';s.linkProvider='icloud';s.view='mail';draw();return}
+  if(startup)readerFonts().then(fonts=>{s.readerFonts=fonts;draw()}).catch(()=>{})
+  await loadScope({startup,offline})
+}
+function resetScope(){
+  scopeRevision++;folderGeneration++;clearTimeout(searchTimer);clearTimeout(draftTimer);pool.cancelSearch().catch(()=>{})
+  Object.assign(s,{folder:'inbox',search:'',q:'',filter:'all',msgs:[],total:0,loaded:0,listScroll:0,cur:0,picked:[],
+    folderInfo:[],folders:[],counts:{},sync:null,searchInfo:null,compose:null,draft:null,draftStatus:'',outbox:[],overlay:null,
+    loading:true,error:'',bodyError:'',mobilePane:'list',focus:'list',openMessages:[],threadMessage:null,expandedThread:null,
+    identityForm:null,ruleEditor:null,identitySuggestions:[],rulesStatus:null,sendAt:null,contacts:[],renames:[],localOperations:[]})
+}
+async function loadScope({startup=false,offline=false}={}){
+  const previousReady=s.enteredInbox
+  resetScope()
+  const revision=scopeRevision,entry=activeEntry()
+  if(!entry)return
+  if(startup&&s.scope!==ALL_MAILBOXES){
+    try{
+      const cached=await startupWindow(s.account,s.folder)
+      if(cached&&revision===scopeRevision&&!s.msgs.length){
+        s.msgs=rebase(cached.snapshot.msgs,cached.transactions).map(row=>({...row,...binding(entry),id:entry.mailboxKey+'|'+(row.bodyKey||row.id)}))
+        s.total=cached.snapshot.total;s.sync=cached.sync;s.enteredInbox=true;if(cached.prefs){entry.prefs=cached.prefs;usePrefs(cached.prefs)}draw()
+      }
+    }catch{ /* The replica reports storage failures. */ }
+  }
+  if(revision!==scopeRevision)return
+  if(!startup&&previousReady)s.enteredInbox=true
+  usePrefs(entry.prefs)
+  const drafts=Promise.allSettled(pool.resolveTargets(s.scope).map(async target=>{
+    const draft=await target.client?.call('get',{store:'drafts',key:'current'})
+    return draft&&{...draft,...binding(target)}
+  })).then(results=>{
+    if(revision!==scopeRevision||s.draft)return
+    s.draft=results.map(result=>result.value).filter(Boolean).sort((a,b)=>(b.editedAt||0)-(a.editedAt||0))[0]||null;draw()
+  })
   draw()
+  if(!offline){loadPreferences();loadOutbox();loadNotifications(startup);loadOperations()}
+  await Promise.all([drafts,loadFolders()])
+}
+async function updateFolders(){
+  const revision=scopeRevision,scope=s.scope
+  const all=await pool.folders(ALL_MAILBOXES)
+  if(revision!==scopeRevision)return false
+  s.perMailbox=all.perMailbox
+  const entry=activeEntry(),data=scope===ALL_MAILBOXES?all:entry
+  if(!data)return false
+  s.sync=scope===ALL_MAILBOXES?all.sync:entry.status
+  s.folders=data.folders;s.folderInfo=data.folderInfo;s.counts=data.counts
+  s.pending=all.perMailbox.reduce((sum,mailbox)=>sum+mailbox.pending,0);s.rejected=all.perMailbox.flatMap(mailbox=>mailbox.rejected)
+  const unread=all.counts.inbox||0
+  try{if(unread)navigator.setAppBadge?.(unread)?.catch(()=>{});else navigator.clearAppBadge?.()?.catch(()=>{})}catch{}
+  return true
 }
 async function onReplicaEvent(event){
   if(s.leaving)return
+  const entry=pool.get(event.mailboxKey)
+  if(!entry)return
+  const selected=s.scope===ALL_MAILBOXES||s.scope===entry.mailbox.address
   if(event.type==='folder-remapped'){
     const renamed=name=>typeof name==='string'&&(name===event.from||event.delimiter&&name.startsWith(event.from+event.delimiter))?event.to+name.slice(event.from.length):name
-    s.folder=renamed(s.folder)
-    if(s.ruleEditor)for(const action of s.ruleEditor.actions)if(action.action==='move')action.target=renamed(action.target)
-    if(s.draft){for(const field of ['replyFolder','draftFolder'])s.draft[field]=renamed(s.draft[field]);replica.call('put',{store:'drafts',key:'current',value:s.draft}).catch(err=>say(errorText(err),true))}
-    for(const [key,value]of Object.entries(s.bodies)){const parts=key.match(/^(.*)\|(\d+)\|(\d+)$/);if(parts){const folder=renamed(parts[1]);if(folder!==parts[1]){s.bodies[`${folder}|${parts[2]}|${parts[3]}`]={...value,folder};delete s.bodies[key]}}}
-    undoStack=await replica.call('get',{store:'settings',key:'undo'})||[];await loadFolder(s.folder,false,true);return
+    if(s.scope===entry.mailbox.address)s.folder=renamed(s.folder)
+    if(settingsEntry()===entry&&s.ruleEditor)for(const action of s.ruleEditor.actions)if(action.action==='move')action.target=renamed(action.target)
+    if(s.draft&&entryFor(s.draft)===entry){for(const field of ['replyFolder','draftFolder'])s.draft[field]=renamed(s.draft[field]);await persistDraft()}
+    for(const key of Object.keys(s.bodies))if(key.startsWith(entry.mailboxKey+'|'))delete s.bodies[key]
+    if(selected)await loadFolder(s.folder,false,true);return
   }
-  if(event.type==='search-ready'&&s.search===event.search){await loadFolder(s.folder,false,true);return}
-  if(event.type==='bodies-cleared'){bodyRevision++;bodyRequests.clear();s.bodies={};draw();loadBody();return}
+  if(event.type==='search-ready'&&selected&&s.search){await loadFolder(s.folder,false,true);return}
+  if(event.type==='bodies-cleared'){bodyRevision++;bodyRequests.clear();for(const key of Object.keys(s.bodies))if(key.startsWith(entry.mailboxKey+'|'))delete s.bodies[key];draw();loadBody();return}
   if(event.type==='mail-arrival'){
-    if(s.notifyEnabled&&wantsNotification(s.prefs,s.account.mailbox.address,event.message)&&globalThis.Notification?.permission==='granted'){const registration=await navigator.serviceWorker?.getRegistration();registration?.active?.postMessage({type:'mail-arrival',notification:{title:event.message.from,body:event.message.subject,tag:event.message.key,data:{folder:event.message.folder,id:event.message.id,validity:event.message.uidValidity,owner:s.account.email,account:s.account.mailbox.address,mailboxId:s.account.mailbox.id}}})}return
+    const {mailbox}=entry
+    if(entry.notifyEnabled&&wantsNotification(entry.prefs,mailbox.address,event.message)&&globalThis.Notification?.permission==='granted'){
+      const registration=await navigator.serviceWorker?.getRegistration();registration?.active?.postMessage({type:'mail-arrival',notification:{title:event.message.from,body:event.message.subject,tag:event.message.key,data:{folder:event.message.folder,id:event.message.id,validity:event.message.uidValidity,owner:s.account.email,account:mailbox.address,mailboxId:mailbox.id}}})
+    }return
   }
   if(event.type==='mirror'){
-    s.sync=event.status;s.syncID=event.syncId;s.folderInfo=event.folders;s.folders=event.folders.map(folder=>folder.name)
-    s.counts={};for(const folder of event.folders)s.counts[folder.role||folder.name]=folder.unread
-    const unread=s.counts.inbox||s.counts.INBOX||0;try{if(unread)navigator.setAppBadge?.(unread)?.catch(()=>{});else navigator.clearAppBadge?.()?.catch(()=>{})}catch{}
-    if(event.prefs){s.prefs=event.prefs;s.theme=event.prefs.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):event.prefs.theme;s.signal=event.prefs.signal}
-    if(!replica)return;await loadFolder(s.folder,false,true);return
+    if(entry===activeEntry()&&event.prefs)usePrefs(event.prefs)
+    if(await updateFolders()){draw();if(selected)await loadFolder(s.folder,false,true)}return
   }
-  if(event.type==='sync-connected'){s.offline=false;s.error='';draw()}
-  if(event.type==='sync-disconnected'){s.offline=true;draw()}
-  if(event.type==='storage-error'){s.error='Local storage could not be updated: '+event.error;draw()}
-  if(event.type==='agent-change'){s.agentChanges=[event.change,...(s.agentChanges||[]).filter(change=>change.syncId!==event.change.syncId)].slice(0,100);draw()}
-  if(event.type==='queue'){const previous=s.pending;s.pending=event.pending;s.rejected=event.rejected;draw();if(previous>0&&event.pending===0&&navigator.onLine)loadFolder(s.folder,false,true)}
-  if(event.type==='offline'){s.offline=true;draw()}
-  if(event.type==='auth-required'){s.error='Your session or account changed. Sign in again before syncing queued changes.';draw()}
-  if(event.type==='rejected'){say('Queued action rejected: '+event.transaction.error+' // OPEN PENDING ACTIONS',true);if(event.transaction.kind==='send'&&!s.draft){await restoreDraft(event.transaction.body);s.compose='float';draw()}}
-  if(event.type==='ack'&&event.transaction.kind==='send'){await loadOutbox();const status=event.result.status;if(status==='pending')queuedSend(event.result);else say(({sent:'MESSAGE ALREADY SENT',sending:'MESSAGE IS SENDING',cancelled:'SEND WAS CANCELLED',uncertain:'DELIVERY IS UNCONFIRMED // CHECK OUTBOX'})[status]||'MESSAGE QUEUED ON SERVER')}
-  if(event.type==='cleared'){s.msgs=[];s.bodies={};s.draft=null;draw()}
-}
-async function initReplica(){
- readerFonts().then(fonts=>{s.readerFonts=fonts;draw()}).catch(()=>{})
- const binding=replicaName(s.account.email,s.account.mailbox.address,s.account.mailbox.id)
- replicaAccount=binding;replica?.close();const client=openReplica(s.account,event=>{if(replica===client&&!s.leaving)onReplicaEvent(event).catch(err=>{if(replica===client)say(errorText(err),true)})});replica=client
- try{
-   const cached=await startupWindow(s.account,s.folder)
-   if(cached&&client===replica&&!s.msgs.length){s.msgs=rebase(cached.snapshot.msgs,cached.transactions);s.total=cached.snapshot.total;s.folderInfo=cached.folders;s.folders=cached.folders.map(folder=>folder.name);s.prefs=cached.prefs||s.prefs;s.theme=s.prefs.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):s.prefs.theme||s.theme;s.signal=!!s.prefs.signal;s.sync=cached.sync;s.enteredInbox=true;s.counts={};for(const folder of cached.folders)s.counts[folder.role||folder.name]=folder.unread;draw()}
- }catch{ /* The replica reports storage failures; startup can continue without a snapshot. */ }
- await client.ready
- const draft=await replica.call('get',{store:'drafts',key:'current'});if(draft)s.draft=draft
- undoStack=await replica.call('get',{store:'settings',key:'undo'})||[]
+  if(['sync-connected','sync-disconnected','offline','auth-required'].includes(event.type)){
+    s.offline=!navigator.onLine||pool.resolveTargets(s.scope).every(target=>target.offline&&target.status.phase!=='auth_failed')
+    if(event.type==='sync-connected'&&selected)s.error=''
+    await updateFolders();draw();return
+  }
+  if(event.type==='storage-error'&&selected){s.error='Local storage could not be updated: '+event.error;draw()}
+  if(event.type==='agent-change'){s.agentChanges=mergeActivity([tagItem(event.change,entry,event.change.syncId),...(s.agentChanges||[])]);draw()}
+  if(event.type==='queue'){const previous=s.pending;await updateFolders();draw();if(previous>0&&s.pending===0&&selected&&navigator.onLine)loadFolder(s.folder,false,true)}
+  if(event.type==='rejected'){say('Queued action rejected: '+event.transaction.error+' // OPEN PENDING ACTIONS',true);if(event.transaction.kind==='send'&&!s.draft){await restoreDraft(event.transaction.body,entry);s.compose='float';draw()}}
+  if(event.type==='ack'&&event.transaction.kind==='send'){await loadOutbox();const status=event.result.status;if(status==='pending')queuedSend(tagItem(event.result,entry));else say(({sent:'MESSAGE ALREADY SENT',sending:'MESSAGE IS SENDING',cancelled:'SEND WAS CANCELLED',uncertain:'DELIVERY IS UNCONFIRMED // CHECK OUTBOX'})[status]||'MESSAGE QUEUED ON SERVER')}
 }
 async function wakeReplay(){
  try{const registration=await navigator.serviceWorker?.getRegistration();if(registration?.sync)await registration.sync.register('terminal-mail-replay')}catch{}
 }
-function restoreDraft(draft){s.draft={...draft,to:(draft.to||[]).join(', '),cc:(draft.cc||[]).join(', '),bcc:(draft.bcc||[]).join(', ')};delete s.draft.transactionId;delete s.draft.sendAt;return replica?.call('put',{store:'drafts',key:'current',value:s.draft})}
+function restoreDraft(draft,entry){
+ s.draft={...draft,...binding(entry),editedAt:Date.now(),to:(draft.to||[]).join(', '),cc:(draft.cc||[]).join(', '),bcc:(draft.bcc||[]).join(', ')}
+ delete s.draft.transactionId;delete s.draft.sendAt;return persistDraft()
+}
 async function loadPreferences() {
- try {s.prefs=await request('/api/mail/preferences');s.theme=s.prefs.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):s.prefs.theme;s.signal=s.prefs.signal;await replica?.call('put',{store:'settings',key:'preferences',value:s.prefs});draw()}
- catch(err){say('Preferences could not be loaded. '+errorText(err),true)}
+ const entry=activeEntry(),revision=scopeRevision
+ try{const prefs=await requestForMailbox(entry.mailbox,'/api/mail/preferences');if(revision!==scopeRevision)return;entry.prefs=prefs;usePrefs(prefs);await entry.client?.call('put',{store:'settings',key:'preferences',value:prefs});draw()}
+ catch(err){if(revision===scopeRevision&&navigator.onLine)say('Preferences could not be loaded. '+errorText(err),true)}
 }
 async function savePreference(key,value) {
- const old=s.prefs[key];s.prefs[key]=value
- if(key==='theme')s.theme=value==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):value
- if(key==='signal')s.signal=value
+ const entry=perMailboxTab()?settingsEntry():activeEntry(),prefs=entry.prefs,old=prefs[key]
+ prefs[key]=value
+ if(entry===activeEntry())usePrefs(prefs)
  draw()
- let saved=false
- try{await request('/api/mail/preferences',{method:'PATCH',body:JSON.stringify({[key]:value})});saved=true}
- catch(err){s.prefs[key]=old;if(key==='theme')s.theme=old==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):old;if(key==='signal')s.signal=old;say('Preference not saved. '+errorText(err),true)}
- if(saved){try{if(key==='stripTracking'){await replica.call('clear-bodies');await loadBody()}if(key==='remoteContent'||key==='allowedSenders')await loadRemoteAutomatically()}catch(err){say(errorText(err),true)}}
- return saved
+ try{await requestForMailbox(entry.mailbox,'/api/mail/preferences',{method:'PATCH',body:JSON.stringify({[key]:value})})}
+ catch(err){prefs[key]=old;if(entry===activeEntry())usePrefs(prefs);say('Preference not saved. '+errorText(err),true);return false}
+ try{if(key==='stripTracking'){await entry.client.call('clear-bodies');await loadBody()}if(key==='remoteContent'||key==='allowedSenders')await loadRemoteAutomatically()}catch(err){report(err)}
+ return true
+}
+async function canRestoreDraft(entry){
+ if(s.sending||s.attaching||savingDraft)return false
+ const existing=s.draft||await entry.client.call('get',{store:'drafts',key:'current'})
+ if(existing&&!confirm('Restore this message over the local draft in '+entry.mailbox.address+'?'))return false
+ clearTimeout(draftTimer);if(s.draft&&entryFor(s.draft)!==entry)await persistDraft();return true
+}
+const tagItem=(item,entry,id=item.id)=>({...item,...binding(entry),actionId:entry.mailboxKey+'|'+id})
+const mergeActivity=changes=>[...new Map(changes.map(change=>[change.actionId,change])).values()].sort((a,b)=>Date.parse(b.at)-Date.parse(a.at)).slice(0,100)
+async function mailboxItems(scope,path){
+ const results=await Promise.allSettled(pool.resolveTargets(scope).map(async entry=>(await requestForMailbox(entry.mailbox,path)||[]).map(item=>tagItem(item,entry,item.id??item.syncId))))
+ if(results.length&&results.every(result=>result.status==='rejected'))throw results[0].reason
+ return results.flatMap(result=>result.value||[])
 }
 async function loadSettings(tab){
- try{if(tab==='agents')[s.clients,s.agentChanges]=await Promise.all([request('/api/clients'),request('/api/mail/activity')]);if(tab==='account')s.sessions=await request('/api/sessions');if(tab==='identities')s.identitySuggestions=await replica.call('identity-suggestions');if(tab==='notifications')await loadNotifications();if(tab==='rules')await loadRules();draw()}
- catch(err){say('Settings could not be loaded: '+errorText(err),true)}
+ const entry=settingsEntry()
+ try{
+  if(tab==='agents'){const [clients,changes]=await Promise.all([request('/api/clients'),mailboxItems(ALL_MAILBOXES,'/api/mail/activity')]);s.clients=clients;s.agentChanges=mergeActivity([...changes,...s.agentChanges||[]].filter(change=>pool.get(change.mailboxKey)))}
+  if(tab==='account')s.sessions=await request('/api/sessions')
+  if(tab==='identities'){const suggestions=await entry.client?.call('identity-suggestions');if(entry===settingsEntry())s.identitySuggestions=suggestions}
+  if(tab==='notifications')await loadNotifications()
+  if(tab==='rules')await loadRules()
+  draw()
+ }catch(err){say('Settings could not be loaded: '+errorText(err),true)}
 }
-async function loadRules(){s.rulesStatus=await request('/api/mail/rules');draw()}
-function editRule(index){clearTimeout(rulePreviewTimer);s.ruleIndex=index;s.ruleEditor=editableRule(s.prefs.rules?.[index]);s.rulePreview=null;s.ruleApply=false;draw();queueRulePreview()}
+async function loadRules(){const entry=settingsEntry(),status=await settingsRequest('/api/mail/rules');if(entry===settingsEntry()){s.rulesStatus=status;draw()}}
+function editRule(index){clearTimeout(rulePreviewTimer);s.ruleIndex=index;s.ruleEditor=editableRule(settingPrefs().rules?.[index]);s.rulePreview=null;s.ruleApply=false;draw();queueRulePreview()}
 function queueRulePreview(){clearTimeout(rulePreviewTimer);s.rulePreview=null;s.rulePreviewLoading=false;s.rulePreviewRevision=(s.rulePreviewRevision||0)+1;rulePreviewTimer=setTimeout(()=>previewRule(false),300)}
 async function previewRule(report=true){
  const editor=s.ruleEditor,revision=s.rulePreviewRevision,form=document.getElementById('rule-form');if(!editor||!form||!(report?form.reportValidity():form.checkValidity()))return
  if(editor.actions.some(action=>action.action==='move'&&!action.target))return
  s.rulePreviewLoading=true;if(report)draw()
- try{const result=await request('/api/mail/rules/preview',{method:'POST',body:JSON.stringify({rule:editor})});if(s.ruleEditor===editor&&revision===s.rulePreviewRevision)s.rulePreview=result}
+ try{const result=await settingsRequest('/api/mail/rules/preview',{method:'POST',body:JSON.stringify({rule:editor})});if(s.ruleEditor===editor&&revision===s.rulePreviewRevision)s.rulePreview=result}
  catch(err){if(report)say('Dry run failed: '+errorText(err),true)}finally{if(s.ruleEditor===editor&&revision===s.rulePreviewRevision){s.rulePreviewLoading=false;draw()}}
 }
 async function saveRule(){
  if(s.ruleSaving||!s.ruleEditor)return
  if(s.ruleEditor.actions.filter(action=>['move','archive'].includes(action.action)).length>1){say('Use one Move or Archive destination per rule.',true);return}
- const editor=s.ruleEditor,existing=s.prefs.rules||[],index=existing.findIndex(rule=>rule.id===editor.id),rules=index<0?[...existing,editor]:existing.map(rule=>rule.id===editor.id?editor:rule)
+ const editor=s.ruleEditor,existing=settingPrefs().rules||[],index=existing.findIndex(rule=>rule.id===editor.id),rules=index<0?[...existing,editor]:existing.map(rule=>rule.id===editor.id?editor:rule)
  s.ruleSaving=true;draw()
- try{if(!await savePreference('rules',rules))return;await loadRules();if(s.ruleApply){await request('/api/mail/rules/apply',{method:'POST',body:JSON.stringify({digest:s.rulesStatus.digest})});await loadRules()}s.ruleEditor=null;say(s.ruleApply?'RULE SAVED // EXISTING INBOX MAIL QUEUED':'RULE SAVED')}
+ try{if(!await savePreference('rules',rules))return;await loadRules();if(s.ruleApply){await settingsRequest('/api/mail/rules/apply',{method:'POST',body:JSON.stringify({digest:s.rulesStatus.digest})});await loadRules()}s.ruleEditor=null;say(s.ruleApply?'RULE SAVED // EXISTING INBOX MAIL QUEUED':'RULE SAVED')}
  catch(err){say('Rule saved; existing mail was not queued. '+errorText(err),true)}finally{s.ruleSaving=false;draw()}
 }
 function pushDeviceName(){const browser=/Firefox/.test(navigator.userAgent)?'Firefox':/Edg\//.test(navigator.userAgent)?'Edge':/Chrome/.test(navigator.userAgent)?'Chrome':'Safari';return browser+' · '+(navigator.userAgentData?.platform||navigator.platform||'This device')}
+const pushKey=entry=>'mail.pushDevice:'+s.account.email+':'+entry.mailboxKey
 async function loadNotifications(renew=false){
- const account=s.account
+ const targets=renew?pool.entries():[settingsEntry()]
  s.pushSupported='PushManager' in window&&'serviceWorker' in navigator&&'Notification' in window
- try{
-  const data=await request('/api/mail/push');if(s.account!==account)return;s.push=data
-  const current=JSON.parse(localStorage.getItem('mail.pushDevice')||'null');s.pushID=current?.owner===account.email&&sameMailbox(account.mailbox,{address:current.account,id:current.mailboxId})?current.id:null
-  s.notifyEnabled=!!data.devices.find(device=>device.id===s.pushID)
-  if(renew&&s.pushID&&s.pushSupported&&Notification.permission==='granted'){const registration=await navigator.serviceWorker.ready,subscription=await registration.pushManager.getSubscription();if(subscription&&s.account===account){const device=await registerPush(subscription);s.push.devices=[...data.devices.filter(candidate=>candidate.id!==device.id),device]}}
-  draw()
- }catch(err){s.pushError=errorText(err);draw()}
+ await Promise.all(targets.map(async entry=>{
+  if(!entry)return
+  try{
+   const data=await requestForMailbox(entry.mailbox,'/api/mail/push')
+   const legacy=JSON.parse(localStorage.getItem('mail.pushDevice')||'null')
+   const id=localStorage.getItem(pushKey(entry))||(legacy?.owner===s.account.email&&sameMailbox(entry.mailbox,{address:legacy.account,id:legacy.mailboxId})?legacy.id:null)
+   entry.pushID=id;entry.notifyEnabled=!!data.devices.find(device=>device.id===id);entry.push=data;entry.pushError=''
+   if(renew&&id&&s.pushSupported&&Notification.permission==='granted'){
+    const registration=await navigator.serviceWorker.ready,subscription=await registration.pushManager.getSubscription()
+    if(subscription&&pool.get(entry.mailboxKey)===entry){const device=await registerPush(subscription,entry);data.devices=[...data.devices.filter(candidate=>candidate.id!==device.id),device]}
+   }
+  }catch(err){entry.pushError=errorText(err)}
+ }));draw()
 }
-async function registerPush(subscription){
- const device=await request('/api/mail/push',{method:'POST',body:JSON.stringify({subscription:subscription.toJSON(),name:pushDeviceName(),zone:Intl.DateTimeFormat().resolvedOptions().timeZone})})
- s.pushID=device.id;s.notifyEnabled=true;localStorage.setItem('mail.pushDevice',JSON.stringify({id:device.id,owner:s.account.email,account:s.account.mailbox.address,mailboxId:s.account.mailbox.id}));return device
+async function registerPush(subscription,entry){
+ const device=await requestForMailbox(entry.mailbox,'/api/mail/push',{method:'POST',body:JSON.stringify({subscription:subscription.toJSON(),name:pushDeviceName(),zone:Intl.DateTimeFormat().resolvedOptions().timeZone})})
+ entry.pushID=device.id;entry.notifyEnabled=true;localStorage.setItem(pushKey(entry),device.id);return device
 }
 async function enablePush(){
- if(!s.pushSupported||!s.push?.publicKey)return
+ const entry=settingsEntry()
+ if(!s.pushSupported||!entry.push?.publicKey)return
  const permission=await Notification.requestPermission();if(permission!=='granted'){say('Notifications are blocked. Allow them in your browser settings.',true);return}
- try{const registration=await navigator.serviceWorker.ready,encoded=s.push.publicKey.replace(/-/g,'+').replace(/_/g,'/'),key=Uint8Array.from(atob(encoded),char=>char.charCodeAt(0));const subscription=await registration.pushManager.getSubscription()||await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});await registerPush(subscription);if(s.prefs.notifications==='none'&&!await savePreference('notifications','all'))return;s.pushError='';await loadNotifications();say('NOTIFICATIONS ENABLED')}catch(err){say('Notifications could not be enabled. '+errorText(err),true)}
+ try{const registration=await navigator.serviceWorker.ready,encoded=entry.push.publicKey.replace(/-/g,'+').replace(/_/g,'/'),key=Uint8Array.from(atob(encoded),char=>char.charCodeAt(0));const subscription=await registration.pushManager.getSubscription()||await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});await registerPush(subscription,entry);if(entry.prefs.notifications==='none'){await requestForMailbox(entry.mailbox,'/api/mail/preferences',{method:'PATCH',body:JSON.stringify({notifications:'all'})});entry.prefs.notifications='all'}await loadNotifications();say('NOTIFICATIONS ENABLED')}catch(err){say('Notifications could not be enabled. '+errorText(err),true)}
 }
 async function disablePush(id){
- try{await request('/api/mail/push/'+encodeURIComponent(id),{method:'DELETE',body:'{}'});if(id===s.pushID){s.notifyEnabled=false;localStorage.removeItem('mail.pushDevice');const registration=await navigator.serviceWorker?.getRegistration(),subscription=await registration?.pushManager.getSubscription();await subscription?.unsubscribe()}await loadNotifications();say('DEVICE NOTIFICATIONS DISABLED')}catch(err){say(errorText(err),true)}
+ const entry=settingsEntry()
+ try{await requestForMailbox(entry.mailbox,'/api/mail/push/'+encodeURIComponent(id),{method:'DELETE',body:'{}'});if(id===entry.pushID){entry.notifyEnabled=false;entry.pushID=null;localStorage.removeItem(pushKey(entry));const legacy=JSON.parse(localStorage.getItem('mail.pushDevice')||'null');if(legacy?.id===id)localStorage.removeItem('mail.pushDevice');if(!pool.entries().some(box=>box.notifyEnabled)){const registration=await navigator.serviceWorker?.getRegistration(),subscription=await registration?.pushManager.getSubscription();await subscription?.unsubscribe()}}await loadNotifications();say('DEVICE NOTIFICATIONS DISABLED')}catch(err){report(err)}
 }
 async function loadOperations(){
- const account=s.account,client=replica
- try{const local=await client?.call('transactions')||[],renames=navigator.onLine?await request('/api/mail/operations'):s.renames;if(s.account!==account||client!==replica)return;s.localOperations=local;s.renames=renames;draw()}catch(err){if(s.overlay==='operations')say(errorText(err),true)}
+ const revision=scopeRevision
+ try{const [local,renames]=await Promise.all([pool.transactions(s.scope),navigator.onLine?mailboxItems(s.scope,'/api/mail/operations'):s.renames]);if(revision!==scopeRevision)return;s.localOperations=local;s.renames=renames;draw()}catch(err){if(s.overlay==='operations')report(err)}
 }
-async function loadOutbox() {const account=s.account;try{const outbox=await request('/api/mail/outbox');if(s.account!==account)return;s.outbox=outbox;draw()}catch(err){if(s.account?.connected)say('Could not load scheduled messages.',true)}}
-async function loadFolders() {
-  try {const data=await replica.call('folders');s.folders=data.folders||[];s.folderInfo=data.details||[];s.sync=data.sync;await loadFolder(s.folder)}
-  catch(err){s.loading=false;s.error=errorText(err);draw()}
+async function loadOutbox(){
+ const revision=scopeRevision
+ try{const jobs=await mailboxItems(s.scope,'/api/mail/outbox');if(revision!==scopeRevision)return;s.outbox=jobs.sort((a,b)=>Date.parse(a.sendAt)-Date.parse(b.sendAt));draw()}catch(err){if(revision===scopeRevision&&s.overlay==='outbox')say('Could not load scheduled messages.',true)}
 }
+async function loadFolders(){if(await updateFolders())await loadFolder(s.folder,false,true)}
 async function loadFolder(folder,more=false,quiet=false) {
-  if(!replica)return
-  const generation=++folderGeneration,client=replica
+  if(!s.account?.connected)return
+  const generation=++folderGeneration,scope=s.scope,client=scope!==ALL_MAILBOXES&&activeClient()
   try{
   s.folder=folder;s.bodyError=''
-  if(!more&&!quiet){s.msgs=[];s.total=0;s.cur=0;s.listScroll=0;s.picked=[];s.mobilePane='list'}
-  const result=await client.call('query',{folder,filter:s.filter,search:s.search,offset:more?s.msgs.length:0,limit:more?100:Math.max(100,s.msgs.length),vip:s.prefs.vip||[]})
-  if(generation!==folderGeneration||client!==replica)return
-  const rows=result.emails.map(raw=>message(raw,raw.folder||result.folder)),transactions=await client.call('transactions')
-  if(generation!==folderGeneration||client!==replica)return
-  const focused=current(s)?.id,oldPosition=s.cur
-  s.msgs=rebase(more?[...s.msgs,...rows]:rows,transactions);s.total=result.total;s.loaded=result.loaded;s.searchInfo=result.search;s.partial=result.partial;s.loading=false
-  if(!rows.length){const cached=await client.call('get',{store:'snapshots',key:folder});if(cached&&!s.sync?.ready){s.msgs=rebase(cached.msgs,await client.call('transactions'));s.total=cached.total}}
-  if(generation!==folderGeneration||client!==replica)return
+  if(!more&&!quiet){s.msgs=[];s.total=0;s.cur=0;s.listScroll=0;s.picked=[];s.mobilePane='list';s.loading=true;draw()}
+  const search=s.search&&searchTokens(s.search).every(token=>/^(mailbox|account):/i.test(token))?s.search+' in:all':s.search
+  const result=await pool.query(scope,{folder,filter:s.filter,search,offset:more?s.msgs.length:0,limit:more?100:Math.max(100,s.msgs.length)})
+  if(generation!==folderGeneration)return
+  const rows=result.emails.map(raw=>{const m=message(search!==s.search?{...raw,searchQuery:s.search}:raw,raw.folder||result.folder);return {...m,f:m.folderRole||m.f}}),focused=current(s)?.id,oldPosition=s.cur
+  s.msgs=more?[...s.msgs,...rows]:rows;s.total=result.total;s.loaded=result.loaded;s.searchInfo=result.search;s.partial=result.partial;s.loading=false
   const index=focused?visible(s).findIndex(message=>message.id===focused):-1
   s.cur=quiet&&focused?(index>=0?index:Math.min(oldPosition,visible(s).length-1)):visible(s).length?0:-1
+  if(current(s)?.id!==focused){s.expandedThread=null;s.threadMessage=null;s.openMessages=[]}
   if(s.msgs.length)s.enteredInbox=s.enteredInbox||s.sync?.phase!=='importing'
-  await client.call('put',{store:'snapshots',key:folder,value:{msgs:s.msgs,total:s.total}})
-  draw();loadBody()
-  }catch(err){if(client===replica){s.error=errorText(err);s.loading=false;draw()}}
+  if(client&&!s.search&&s.filter==='all'&&(rows.length||s.sync?.ready))await client.call('put',{store:'snapshots',key:folder,value:{msgs:s.msgs,total:s.total}})
+  if(generation===folderGeneration){draw();loadBody()}
+  }catch(err){if(generation===folderGeneration){s.error=errorText(err);s.loading=false;draw()}}
 }
 function searchMail(text){
- s.q=text;s.search=text;s.cur=0;s.picked=[];clearTimeout(searchTimer);replica?.call('cancel-search');draw();loadFolder(s.folder,false,true)
- if(text)searchTimer=setTimeout(async()=>{try{await replica.call('search-bodies',{search:text});if(s.search===text){await loadFolder(s.folder,false,true);if(navigator.onLine)await replica.call('remote-search',{search:text})}}catch(err){if(s.search===text)say('Search could not read cached bodies. '+errorText(err),true)}},150)
+ s.q=text;s.search=text;s.cur=0;s.picked=[];clearTimeout(searchTimer);pool.cancelSearch().catch(()=>{});draw();loadFolder(s.folder,false,true)
+ const revision=scopeRevision,scope=s.scope
+ if(text)searchTimer=setTimeout(async()=>{try{await pool.searchBodies(scope,text);if(revision===scopeRevision&&s.search===text){await loadFolder(s.folder,false,true);if(revision===scopeRevision&&s.search===text&&navigator.onLine)await pool.remoteSearch(scope,text)}}catch(err){if(revision===scopeRevision&&s.search===text)say('Search could not read cached bodies. '+errorText(err),true)}},150)
 }
 async function loadBody(force=false,target=current(s)) {
   warmNearby(target)
-  const latest=target?.threadMessages?.at(-1),m=latest?message(latest,latest.folder):target;if(!m||m.pendingLocation||target?.pendingLocation||bodyRequests.has(m.id)||s.bodies[m.id]&&!force)return
-  const client=replica,version=bodyRevision,token={};bodyRequests.set(m.id,token);s.bodyError=''
-  try{if(force)await client.call('remove',{store:'bodies',key:m.id});const body=await client.call('body',{key:m.id,folder:m.folder,id:m.uid,validity:m.uidValidity});if(client!==replica||version!==bodyRevision||!s.account?.connected)return;s.bodies[m.id]=body;prepareBodyHTML(body);loadRemoteAutomatically();if(current(s)?.id===m.id||current(s)?.threadId===m.threadId)draw()}
-  catch(err){if(client===replica&&version===bodyRevision&&current(s)?.id===m.id){s.bodyError=s.offline?'This message body has not been cached on this device.':errorText(err);draw()}}
+  const latest=target?.threadMessages?.at(-1),m=latest?message(latest,latest.folder):target,entry=entryFor(m)
+  if(!entry||!m||m.pendingLocation||target?.pendingLocation||bodyRequests.has(m.id)||s.bodies[m.id]&&!force)return
+  const version=bodyRevision,token={};bodyRequests.set(m.id,token);s.bodyError=''
+  try{
+    if(force)await entry.client.call('remove',{store:'bodies',key:m.bodyKey})
+    const body=await pool.body(entry.mailboxKey,{key:m.bodyKey,folder:m.folder,id:m.uid,validity:m.uidValidity})
+    if(pool.get(entry.mailboxKey)!==entry||version!==bodyRevision||!s.account?.connected)return
+    s.bodies[m.id]={...body,...binding(entry)};prepareBodyHTML(s.bodies[m.id]);loadRemoteAutomatically()
+    const focused=current(s);if(focused?.mailboxKey===m.mailboxKey&&(focused.id===m.id||focused.threadId===m.threadId))draw()
+  }catch(err){if(version===bodyRevision&&current(s)?.id===m.id){s.bodyError=s.offline?'This message body has not been cached on this device.':errorText(err);draw()}}
   finally{if(bodyRequests.get(m.id)===token)bodyRequests.delete(m.id)}
 }
+function groupMessages(items){
+ const groups=new Map()
+ for(const item of items){const key=item.mailboxKey;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(item)}
+ return groups
+}
 function warmNearby(target){
- const rows=visible(s),index=rows.findIndex(row=>row.id===target?.id)
- const nearby=[target,...rows.slice(index+1,index+4),...rows.slice(Math.max(0,index-2),index)].filter(Boolean)
- const messages=nearby.filter(row=>!row.pendingLocation).map(row=>row.threadMessages?.at(-1)||{folder:row.folder,uidValidity:row.uidValidity,id:row.uid})
- replica?.call('prefetch',{messages}).catch(()=>{})
+ if(!target)return
+ const rows=visible(s),index=rows.findIndex(row=>row.id===target.id)
+ const nearby=[target,...rows.slice(index+1,index+4),...rows.slice(Math.max(0,index-2),index)]
+ pool.prefetch(groupMessages(nearby.filter(row=>!row.pendingLocation).map(row=>row.threadMessages?.at(-1)||row))).catch(()=>{})
 }
 root.addEventListener('pointerover',event=>{
  const row=event.target.closest('.row');if(row&&!row.contains(event.relatedTarget))warmNearby(visible(s)[Number(row.dataset.i)])
@@ -288,23 +413,19 @@ async function markOpenedRead(){
  const m=current(s)
  if((s.desktop||s.mobilePane==='reader')&&!s.picked.length&&m?.un&&m.f!=='drafts')await mutate('read',{read:true})
 }
-function openLink(mode){
-  const mailbox=s.account.mailbox
-  s.linkMode=mode;s.linkProvider=mode==='relink'?mailbox.provider:'icloud'
-  s.linkEmail=mode==='relink'?mailbox.address:'';s.linkError='';s.view='link'
-}
-function reloadMailbox(mailbox){
-  selectMailbox(sessionStorage,s.account.email,mailbox?.address||'',mailbox?.id)
-  s.leaving=true
+function openLink(mode,mailbox){
   clearTimeout(draftTimer)
-  location.replace(location.pathname)
+  s.linkTarget=mailbox;s.linkMode=mode;s.linkProvider=mailbox?.provider||'icloud'
+  s.linkEmail=mailbox?.address||'';s.linkError='';s.overlay=null;s.view='link'
 }
 async function switchMailbox(address){
-  const target=s.account.mailboxes.find(mailbox=>mailbox.address===address)
-  if(!target||sameMailbox(target,s.account.mailbox))return
-  if(s.sending||s.attaching){say('Wait for the current draft action before switching mailboxes.');return}
-  if(s.draft)await replica.call('put',{store:'drafts',key:'current',value:s.draft})
-  reloadMailbox(target)
+  if(address===s.scope||!(address===ALL_MAILBOXES&&s.account.mailboxes.length>1||pool.forAddress(address)))return
+  if(s.sending||s.attaching||savingDraft||s.switching||s.changingFrom){say('Wait for the current draft action before switching mailboxes.');return}
+  s.switching=true
+  try{
+    clearTimeout(draftTimer);await persistDraft()
+    clearAccountParam();setScope(address);s.view='mail';await loadScope({offline:s.offline})
+  }finally{s.switching=false}
 }
 async function linkAccount(form) {
   if(s.busy||s.leaving)return
@@ -317,59 +438,112 @@ async function linkAccount(form) {
   form.elements.namedItem('mailbox-password').value=''
   s.busy=true;s.linkError='';draw()
   try{
-    const address=await saveMailbox({email,password,provider},s.linkMode==='relink')
-    reloadMailbox(s.linkMode==='relink'?s.account.mailbox:{address})
+    await persistDraft()
+    const address=await saveMailbox({email,password,provider},s.linkMode==='relink',s.linkTarget)
+    const account=normalizeAccount(await getAccount(address))
+    rememberMailboxes(localStorage,account.email,account.mailboxes)
+    clearAccountParam();s.view='mail';s.linkMode='';s.dismissedAuth=null
+    await useAccount(account,address)
+    pool.retry(address).catch(report)
   }catch(err){s.linkError=errorText(err)}finally{s.busy=false;draw()}
 }
-async function unlinkMailbox(){
-  const {email,mailbox,mailboxes}=s.account
-  if(s.busy||!confirm('Unlink '+mailbox.address+' and clear its local drafts and cache? Mail stays with your provider.'))return
+async function unlinkMailbox(mailbox){
+  const {email,mailboxes}=s.account
+  if(!mailbox||s.busy||s.sending||savingDraft||s.attaching||!confirm('Unlink '+mailbox.address+' and clear its local drafts and cache? Mail stays with your provider.'))return
   s.busy=true;draw()
-  try{await removeMailbox()}
-  catch(err){s.busy=false;say(errorText(err),true);return}
-  const remaining=mailboxes.filter(item=>!sameMailbox(item,mailbox))
-  rememberMailboxes(localStorage,email,remaining)
-  clearTimeout(draftTimer)
-  try{await replica?.call('clear')}catch(err){console.error('Could not clear the unlinked mailbox cache',err)}
-  reloadMailbox(remaining[0])
+  try{
+    clearTimeout(draftTimer);if(s.draft?.mailbox!==mailbox.address)await persistDraft()
+    await removeMailbox(mailbox);clearAccountParam()
+    const remaining=mailboxes.filter(item=>!sameMailbox(item,mailbox)),scope=s.scope===mailbox.address?remaining[0]?.address:s.scope
+    rememberMailboxes(localStorage,email,remaining)
+    try{await pool.clear(mailbox)}catch(err){console.error('Could not clear the unlinked mailbox cache',err)}
+    for(const key of Object.keys(s.bodies))if(key.startsWith(mailboxKey(mailbox)+'|'))delete s.bodies[key]
+    s.view=remaining.length&&s.scope!==mailbox.address?'settings':'mail'
+    await useAccount({...s.account,connected:!!remaining.length,mailboxes:remaining},scope)
+  }catch(err){report(err)}finally{s.busy=false;draw()}
 }
 async function logout(){
   if(s.busy||(s.pending||s.draft)&&!confirm('Sign out and clear local drafts and pending changes from this device? Server drafts stay in your mailbox.'))return
   await request('/auth/logout',{method:'POST'})
   forgetMailboxes(localStorage,sessionStorage,s.account.email)
   navigator.clearAppBadge?.()?.catch(()=>{})
-  try{await replica?.call('clear')}finally{s.leaving=true;location.replace('/')}
+  try{await pool.clearAll()}finally{s.leaving=true;location.replace('/')}
 }
-async function mutate(op,extra={},inverse) {
+async function mutate(op,extra={},inverse){
   const selected=s.picked.length?s.msgs.filter(m=>s.picked.includes(m.id)):[current(s)].filter(Boolean)
   if(selected.some(m=>m.pendingLocation||m.actionMessages?.some(raw=>raw.pendingLocation))){say('Wait for the pending move to finish before changing this conversation.');return}
-  const items=selected.flatMap(m=>m.actionMessages?.map(raw=>message(raw,raw.folder))||[m]).filter(m=>op!=='move'||m.folder!==extra.target)
-  if(!items.length)return
-  s.overlay=null;s.swipeID=null
-  const done=items.map(m=>({...m,transactionId:crypto.randomUUID()})),reversible=!!inverse||op==='move'||op==='snooze'
-  if(reversible){undoStack.push(done.map(m=>inverse?{op,folder:m.folder,id:m.uid,validity:m.uidValidity,...inverse(m)}:op==='snooze'&&m.f==='snoozed'?{op:'snooze',folder:m.folder,id:m.uid,validity:m.uidValidity,until:m.snoozeUntil||null}:{op:'undoMove',folder:m.folder,originalTransaction:m.transactionId}));if(undoStack.length>20)undoStack.shift()}
+  const items=selected.flatMap(m=>m.actionMessages?.map(raw=>message(raw,raw.folder))||[m])
+  const created=Date.now(),group=crypto.randomUUID(),batches=new Map(),unavailable=new Set()
+  for(const m of items){
+    const entry=entryFor(m);if(!entry?.client)continue
+    const id=crypto.randomUUID(),body={op,folder:m.folder,id:m.uid,validity:m.uidValidity,...extra}
+    delete body.targetRole
+    if(op==='move'){
+      body.target=extra.targetRole?destination(entry,extra.targetRole):extra.target
+      if(extra.targetRole==='trash'&&m.folder===body.target){body.op='delete';body.permanent=true;delete body.target}
+      else if(m.folder===body.target)continue
+      else if(!entry.folders.includes(body.target)){unavailable.add(entry.mailbox.address);continue}
+    }
+    if(!batches.has(entry))batches.set(entry,{transactions:[],undo:[]})
+    const batch=batches.get(entry)
+    batch.transactions.push({id,path:'/api/mail/mutate',body,kind:'mutation',messageKey:m.bodyKey})
+    const undo=inverse?{op,...inverse(m)}:op==='snooze'&&(m.folderRole||m.f)==='snoozed'?{op:'snooze',until:m.snoozeUntil||null}:
+      body.op==='move'||op==='snooze'?{op:'undoMove',originalTransaction:id}:null
+    if(undo)batch.undo.push({folder:m.folder,id:m.uid,validity:m.uidValidity,...undo,mailboxKey:entry.mailboxKey,created,group})
+  }
+  if(unavailable.size){say('Destination folder is unavailable in '+[...unavailable].join(', ')+'.',true);return}
+  if(!batches.size)return
+  if([...batches.values()].some(batch=>batch.transactions.some(tx=>tx.body.permanent))&&!confirm('Permanently delete the selected messages in Trash? This cannot be undone.'))return
+  s.overlay=null;s.swipeID=null;s.picked=[]
   for(const m of selected){if(op==='read')m.un=!extra.read;if(op==='flag')m.fl=extra.color||null}
-  if(['move','delete','unsnooze'].includes(op)||op==='snooze'&&role(targetFolder(s,s.folder))!=='snoozed')s.msgs=s.msgs.filter(m=>!selected.includes(m))
-  s.picked=[];s.cur=Math.min(s.cur,visible(s).length-1);draw()
-  const transactions=done.map(m=>({id:m.transactionId,path:'/api/mail/mutate',body:{op,folder:m.folder,id:m.uid,validity:m.uidValidity,...extra},kind:'mutation',messageKey:m.id}))
-  const persistence=replica.call('queue-batch',{transactions,...(reversible?{undoStack}: {})});for(const m of done)inflightTransactions.set(m.transactionId,persistence)
-  try{await persistence;wakeReplay();await loadFolder(s.folder,false,true);say(`${op.toUpperCase()}: ${done.length} MESSAGE${done.length===1?'':'S'}${s.offline?' // QUEUED':''}`,false,reversible)}
-  catch(err){undoStack=await replica.call('get',{store:'settings',key:'undo'}).catch(()=>[])||[];await loadFolder(s.folder,false,true);say('Could not save the action locally. '+errorText(err),true)}
-  finally{for(const m of done)inflightTransactions.delete(m.transactionId)}
+  draw()
+  const results=await writeActions(()=>Promise.allSettled([...batches].map(async([entry,batch])=>{
+    const undoStack=batch.undo.length?[...(await entry.client.call('get',{store:'settings',key:'undo'})||[]),batch.undo].slice(-20):undefined
+    await entry.client.call('queue-batch',{transactions:batch.transactions,undoStack});return batch
+  })))
+  wakeReplay();await loadFolder(s.folder,false,true)
+  const saved=results.flatMap(result=>result.value?[result.value]:[]),count=saved.reduce((sum,batch)=>sum+batch.transactions.length,0)
+  if(saved.length!==results.length)say(count+' saved. Some actions could not be saved locally. '+errorText(results.find(result=>result.status==='rejected').reason),true,saved.some(batch=>batch.undo.length))
+  else say(op.toUpperCase()+': '+count+' MESSAGE'+(count===1?'':'S')+(s.offline?' // QUEUED':''),false,saved.some(batch=>batch.undo.length))
 }
-function newDraft(kind) {
+async function undoMutation(){
+ const outcomes=await writeActions(async()=>{
+  const results=await Promise.allSettled(pool.entries().map(async entry=>({entry,stack:await entry.client.call('get',{store:'settings',key:'undo'})||[]})))
+  const latest=results.flatMap(result=>result.value?.stack.length?[result.value]:[])
+    .sort((a,b)=>(b.stack.at(-1)[0]?.created||0)-(a.stack.at(-1)[0]?.created||0)||Number(b.entry===activeEntry())-Number(a.entry===activeEntry()))
+  if(!latest.length)return
+  const group=latest[0].stack.at(-1)[0]?.group
+  const batches=group?latest.filter(({stack})=>stack.at(-1)[0]?.group===group):latest.slice(0,1)
+  return Promise.allSettled(batches.map(({entry,stack})=>{
+    const transactions=stack.at(-1).map(({mailboxKey,created,group,...body})=>({path:'/api/mail/mutate',body,kind:'mutation'}))
+    return entry.client.call('queue-batch',{transactions,undoStack:stack.slice(0,-1)})
+  }))
+ })
+ if(!outcomes)return
+ wakeReplay();await loadFolder(s.folder,false,true)
+ const failure=outcomes.find(result=>result.status==='rejected')
+ if(failure)report(failure.reason);else say(s.offline?'UNDO QUEUED LOCALLY':'UNDO QUEUED')
+}
+async function newDraft(kind) {
+  if(s.sending||s.attaching||savingDraft||s.switching||s.changingFrom)return
   if(kind&&(current(s)?.pendingLocation||current(s)?.actionMessages?.some(raw=>raw.pendingLocation))){say('Wait for the pending move before replying to this conversation.');return}
   if(s.draft&&!window.confirm('Replace the open draft? Save it to your mailbox first to keep a copy.'))return
   const conversation=current(s),selected=conversation?.threadMessages?.find(raw=>raw.key===s.threadMessage),m=selected?message(selected,selected.folder):conversation,body=m&&s.bodies[m.id]
-  s.draft={to:'',cc:'',bcc:'',subject:'',body:'',ccVisible:false,from:s.account.mailbox.address,attachments:[]}
-  if(kind&&m){const envelope=replyRecipients(body||m,[s.account.mailbox.address,...(s.prefs.identities||[]).map(identity=>identity.address)],kind==='reply-all');s.draft.subject=(kind==='forward'?'Fwd: ':'Re: ')+m.subj.replace(/^(re|fwd):\s*/i,'');s.draft.to=kind==='forward'?'':envelope.to.join(', ');s.draft.replyId=kind==='forward'?undefined:m.uid;s.draft.replyFolder=m.folder;s.draft.replyValidity=m.uidValidity;s.draft.replyAll=kind==='reply-all';if(kind==='reply-all'){s.draft.cc=envelope.cc.join(', ');s.draft.ccVisible=true}if(kind==='forward')s.draft.body=`\n\n---------- Forwarded message ----------\nFrom: ${m.from}\nSubject: ${m.subj}\n\n${body?.bodyPlain||m.snip}`}
+  const entry=kind&&m?entryFor(m):activeEntry(),prefs=entry.prefs
+  if(s.draft&&entryFor(s.draft)!==entry)await persistDraft()
+  if((!s.draft||entryFor(s.draft)!==entry)&&await entry.client.call('get',{store:'drafts',key:'current'})&&!confirm('Replace the local draft in '+entry.mailbox.address+'?'))return
+  clearTimeout(draftTimer)
+  s.draft={...binding(entry),editedAt:Date.now(),to:'',cc:'',bcc:'',subject:'',body:'',ccVisible:false,from:entry.mailbox.address,attachments:[]}
+  if(kind&&m){const envelope=replyRecipients(body||m,[entry.mailbox.address,...(prefs.identities||[]).map(identity=>identity.address)],kind==='reply-all');s.draft.subject=(kind==='forward'?'Fwd: ':'Re: ')+m.subj.replace(/^(re|fwd):\s*/i,'');s.draft.to=kind==='forward'?'':envelope.to.join(', ');s.draft.replyId=kind==='forward'?undefined:m.uid;s.draft.replyFolder=m.folder;s.draft.replyValidity=m.uidValidity;s.draft.replyAll=kind==='reply-all';if(kind==='reply-all'){s.draft.cc=envelope.cc.join(', ');s.draft.ccVisible=true}if(kind==='forward')s.draft.body=`\n\n---------- Forwarded message ----------\nFrom: ${m.from}\nSubject: ${m.subj}\n\n${body?.bodyPlain||m.snip}`}
   const delivered=(body?.to||m?.to||[]).map(raw=>raw.match(/<([^>]+)>/)?.[1]||raw)
-  const identity=s.prefs.identities?.find(identity=>delivered.includes(identity.address))||s.prefs.identities?.find(identity=>identity.address===s.account.mailbox.address)
+  const identity=prefs.identities?.find(identity=>delivered.includes(identity.address))||prefs.identities?.find(identity=>identity.address===entry.mailbox.address)
   if(identity){s.draft.from=identity.address;s.draft.signature=identity.signature||'';if(identity.signature)s.draft.body+='\n\n'+identity.signature}
-  s.compose=kind&&kind!=='forward'?'inline':'float';s.overlay=null;s.draftStatus='UNSAVED';replica?.call('put',{store:'drafts',key:'current',value:s.draft});draw();document.getElementById('draft-'+(kind?'body':'to'))?.focus()
+  s.compose=kind&&kind!=='forward'?'inline':'float';s.overlay=null;s.draftStatus='UNSAVED';await persistDraft();draw();document.getElementById('draft-'+(kind?'body':'to'))?.focus()
 }
 const addresses=recipients
-const composePayload=()=>({to:addresses(s.draft.to),cc:addresses(s.draft.cc),bcc:addresses(s.draft.bcc),subject:s.draft.subject,body:s.draft.html?safeRichHTML(s.draft.body):s.draft.body,from:s.draft.from||s.account.mailbox.address,html:!!s.draft.html,attachments:s.draft.attachments||[],replyId:s.draft.replyId,replyFolder:s.draft.replyFolder,replyValidity:s.draft.replyValidity||0,replyAll:s.draft.replyAll||false,draftId:s.draft.serverId||s.draft.draftId||undefined,draftFolder:s.draft.draftFolder||targetFolder(s,'drafts'),draftValidity:s.draft.draftValidity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity||0})
+function composePayload(draft=s.draft,entry=entryFor(draft)){
+  return {to:addresses(draft.to),cc:addresses(draft.cc),bcc:addresses(draft.bcc),subject:draft.subject,body:draft.html?safeRichHTML(draft.body):draft.body,from:draft.from||entry.mailbox.address,html:!!draft.html,attachments:draft.attachments||[],replyId:draft.replyId,replyFolder:draft.replyFolder,replyValidity:draft.replyValidity||0,replyAll:draft.replyAll||false,draftId:draft.serverId||draft.draftId||undefined,draftFolder:draft.draftFolder||destination(entry,'drafts'),draftValidity:draft.draftValidity||entry.folderInfo.find(f=>f.role==='drafts')?.uidValidity||0}
+}
 const base64File=file=>new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(file)})
 async function attachFiles(files){
   if(!s.draft)return
@@ -381,37 +555,67 @@ async function attachFiles(files){
   try{for(const file of files){if(/[\\/\r\n\0]/.test(file.name))throw new Error('That filename contains unsupported characters.');const content=await base64File(file);if(s.draft!==draft)return;draft.attachments.push({filename:file.name,mimeType:file.type||'application/octet-stream',content})}await draftChanged();draw()}catch(err){say('Attachment could not be saved: '+errorText(err),true)}finally{s.attaching=false;draw()}
 }
 async function draftChanged(){
-  s.draftStatus='UNSAVED';draftRevision++;await replica?.call('put',{store:'drafts',key:'current',value:s.draft});clearTimeout(draftTimer);draftTimer=setTimeout(saveDraft,DRAFT_SAVE_DELAY)
+  if(!s.draft)return
+  s.draftStatus='UNSAVED';s.draft.editedAt=Date.now();draftRevision++;const draft=s.draft
+  clearTimeout(draftTimer);await persistDraft(draft)
+  if(s.draft===draft){clearTimeout(draftTimer);draftTimer=setTimeout(saveDraft,DRAFT_SAVE_DELAY)}
+}
+async function changeFrom(value){
+  if(!s.draft||s.sending||s.attaching||savingDraft||s.changingFrom){draw();return}
+  const [key,from]=JSON.parse(value),entry=pool.get(key),oldEntry=entryFor(s.draft),oldDraft=s.draft
+  if(!entry||!oldEntry)return
+  const identity=entry.prefs.identities?.find(identity=>identity.address===from),old=oldDraft.signature||''
+  s.changingFrom=true
+  try{
+    if(entry!==oldEntry&&await entry.client.call('get',{store:'drafts',key:'current'})&&!confirm('Replace the local draft in '+entry.mailbox.address+'?')){document.getElementById('draft-from')?.blur();return}
+    if(s.draft!==oldDraft)return
+    const draft={...oldDraft,...binding(entry),from,signature:identity?.signature||'',editedAt:Date.now()}
+    if(!draft.html){if(old&&draft.body.endsWith(old))draft.body=draft.body.slice(0,-old.length).trimEnd();if(draft.signature)draft.body+='\n\n'+draft.signature}
+    if(entry!==oldEntry){
+      for(const field of ['replyId','replyFolder','replyValidity','replyAll','serverId','draftId','draftFolder','draftValidity','transactionId'])delete draft[field]
+      clearTimeout(draftTimer);await persistDraft(draft);s.draft=draft;await oldEntry.client.call('remove',{store:'drafts',key:'current'})
+    }
+    s.draft=draft;await draftChanged()
+  }finally{s.changingFrom=false;draw()}
 }
 async function editDraft(){
-  const m=current(s);if(!m)return
+  const m=current(s),entry=entryFor(m);if(!m||!entry)return
   if(s.draft&&!window.confirm('Replace the open draft? Save it to your mailbox first to keep a copy.'))return
   try{
-    const body=await replica.call('body',{key:m.id,folder:m.folder,id:m.uid,validity:m.uidValidity}),files=[]
-    for(const file of body.attachments||[]){const blob=await attachmentBlob('/api/mail/attachment?'+new URLSearchParams({folder:m.folder,id:m.uid,validity:m.uidValidity,filename:file.filename}));files.push({filename:file.filename,mimeType:file.mimeType||blob.type||'application/octet-stream',content:await base64File(blob)})}
-    s.draft={to:(body.to||[]).join(', '),cc:(body.cc||[]).join(', '),bcc:(body.bcc||[]).join(', '),subject:body.subject,body:body.bodyHTML||body.bodyPlain||'',html:!!body.bodyHTML,attachments:files,from:s.account.mailbox.address,serverId:m.uid,draftFolder:m.folder,draftValidity:m.uidValidity,ccVisible:!!body.cc?.length||!!body.bcc?.length}
-    await replica.call('put',{store:'drafts',key:'current',value:s.draft});s.compose='float';s.draftStatus='SAVED // DRAFTS';draw()
+    clearTimeout(draftTimer);if(s.draft&&entryFor(s.draft)!==entry)await persistDraft()
+    const body=await pool.body(entry.mailboxKey,{key:m.bodyKey,folder:m.folder,id:m.uid,validity:m.uidValidity}),files=[]
+    for(const file of body.attachments||[]){const blob=await attachmentBlob('/api/mail/attachment?'+new URLSearchParams({folder:m.folder,id:m.uid,validity:m.uidValidity,filename:file.filename}),entry.mailbox);files.push({filename:file.filename,mimeType:file.mimeType||blob.type||'application/octet-stream',content:await base64File(blob)})}
+    s.draft={...binding(entry),editedAt:Date.now(),to:(body.to||[]).join(', '),cc:(body.cc||[]).join(', '),bcc:(body.bcc||[]).join(', '),subject:body.subject,body:body.bodyHTML||body.bodyPlain||'',html:!!body.bodyHTML,attachments:files,from:entry.mailbox.address,serverId:m.uid,draftFolder:m.folder,draftValidity:m.uidValidity,ccVisible:!!body.cc?.length||!!body.bcc?.length}
+    await persistDraft();s.compose='float';s.draftStatus='SAVED // DRAFTS';draw()
   }catch(err){say('Draft could not be opened: '+errorText(err),true)}
 }
 async function saveDraft(){
-  if(!s.draft||s.sending||savingDraft)return
-  const draft=s.draft, revision=draftRevision;savingDraft=true
-  await replica?.call('put',{store:'drafts',key:'current',value:draft})
-  if(!navigator.onLine){savingDraft=false;s.draftStatus='SAVED LOCALLY // OFFLINE';draw();return}
-  clearTimeout(draftTimer);s.draftStatus='SAVING…';draw()
-  try{const result=await request('/api/mail/draft',{method:'POST',body:JSON.stringify(composePayload())});if(s.draft===draft){s.draft.serverId=result.id;s.draft.draftFolder=result.folder||targetFolder(s,'drafts');s.draft.draftValidity=result.validity||s.draft.draftValidity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity;await replica?.call('put',{store:'drafts',key:'current',value:s.draft});s.draftStatus=result.warning?'SAVED // PREVIOUS COPY REMAINS':revision===draftRevision?'SAVED // DRAFTS':'UNSAVED';draw()}else if(draft.sentDuringSave&&result.id){await replica.call('queue',{path:'/api/mail/mutate',body:{op:'delete',folder:result.folder||targetFolder(s,'drafts'),id:result.id,validity:result.validity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity||0,permanent:true},kind:'mutation'});wakeReplay()}}
-  catch(err){s.draftStatus='SAVE FAILED';say(errorText(err),true)}finally{savingDraft=false;if(s.draft===draft&&revision!==draftRevision)draftTimer=setTimeout(saveDraft,DRAFT_SAVE_DELAY)}
+  if(!s.draft||s.sending||savingDraft||s.changingFrom)return
+  const draft=s.draft,entry=entryFor(draft),revision=draftRevision
+  if(!entry)return
+  savingDraft=true;clearTimeout(draftTimer)
+  try{
+    await persistDraft(draft)
+    if(!navigator.onLine){s.draftStatus='SAVED LOCALLY // OFFLINE';draw();return}
+    const payload=composePayload(draft,entry);s.draftStatus='SAVING…';draw()
+    const result=await requestForMailbox(entry.mailbox,'/api/mail/draft',{method:'POST',body:JSON.stringify(payload)})
+    if(s.draft===draft){
+      draft.serverId=result.id;draft.draftFolder=result.folder||payload.draftFolder;draft.draftValidity=result.validity||payload.draftValidity;await persistDraft(draft)
+      s.draftStatus=result.warning?'SAVED // PREVIOUS COPY REMAINS':revision===draftRevision?'SAVED // DRAFTS':'UNSAVED';draw()
+    }else if(draft.sentDuringSave&&result.id){await entry.client.call('queue',{path:'/api/mail/mutate',body:{op:'delete',folder:result.folder||payload.draftFolder,id:result.id,validity:result.validity||payload.draftValidity,permanent:true},kind:'mutation'});wakeReplay()}
+  }catch(err){s.draftStatus='SAVE FAILED';report(err)}finally{savingDraft=false;if(s.draft===draft&&revision!==draftRevision)draftTimer=setTimeout(saveDraft,DRAFT_SAVE_DELAY)}
 }
 async function sendDraft(){
  if(s.draft?.deliveryUncertain&&!confirm('The original delivery is unconfirmed. Check Sent first. Send another copy?'))return
   if(!s.draft||s.sending)return
-  if(s.attaching){say('Wait for attachments to finish loading.');return}
-  if(s.sync?.phase==='auth_failed'){say('Relink this mailbox before sending. Your draft remains saved locally.',true);return}
+  if(s.attaching||s.switching||s.changingFrom){say('Wait for the current draft action before sending.');return}
+  const entry=entryFor(s.draft)
+  if(!entry)return
+  if(entry.status.phase==='auth_failed'){say('Relink this mailbox before sending. Your draft remains saved locally.',true);return}
   // A slow draft save must not block sending; saveDraft removes the copy it lands after the send.
   if(savingDraft)s.draft.sentDuringSave=true
   clearTimeout(draftTimer);s.sending=true;draw()
-  try{const payload={...composePayload(),...(s.sendAt?{sendAt:s.sendAt}:{}),transactionId:s.draft.transactionId||(s.draft.transactionId=crypto.randomUUID())};await replica.call('queue',{path:'/api/mail/outbox',body:payload,kind:'send'});wakeReplay();s.compose=null;s.draft=null;s.sendAt=null;await replica.call('remove',{store:'drafts',key:'current'});say(s.offline?'SEND QUEUED LOCALLY // REPLAYS ON RECONNECT':'MESSAGE QUEUED')}
-
+  try{const payload={...composePayload(),...(s.sendAt?{sendAt:s.sendAt}:{}),transactionId:s.draft.transactionId||(s.draft.transactionId=crypto.randomUUID())};await entry.client.call('queue',{path:'/api/mail/outbox',body:payload,kind:'send'});wakeReplay();s.compose=null;s.draft=null;s.sendAt=null;await entry.client.call('remove',{store:'drafts',key:'current'});say(s.offline?'SEND QUEUED LOCALLY // REPLAYS ON RECONNECT':'MESSAGE QUEUED')}
   catch(err){say('Send could not be confirmed. Check Sent before retrying. '+errorText(err),true)}finally{s.sending=false;draw()}
 }
 async function rebindKey(key){
@@ -424,32 +628,50 @@ async function rebindKey(key){
 async function act(action){
   if(s.leaving||s.busy)return
   if(action.startsWith('switch-mailbox:')){await switchMailbox(action.slice(15));return}
+  if(action.startsWith('relink:')){const entry=pool.forAddress(action.slice(7));if(entry)openLink('relink',entry.mailbox);draw();return}
+  if(action.startsWith('unlink:')){await unlinkMailbox(pool.forAddress(action.slice(7))?.mailbox);return}
+  if(action.startsWith('refresh-mailbox:')){const entry=pool.forAddress(action.slice(16));if(entry){await pool.refresh(entry.mailboxKey);await loadFolders();say('RESYNC REQUESTED // '+entry.mailbox.address)}return}
+  if(action.startsWith('settings-mailbox:')){
+    const entry=pool.forAddress(action.slice(17));if(!entry||entry===settingsEntry()||s.ruleSaving)return
+    s.settingsMailbox=entry.mailbox.address;s.identityForm=null;s.identitySuggestions=[];s.ruleEditor=null;s.rulesStatus=null;s.overlay=null;draw();await loadSettings(s.tab);return
+  }
   if(!action.startsWith('edit-key:'))s.keyEdit=null
-  if(action.startsWith('restore-send:')){if(s.draft&&!confirm('Replace the current local draft with this unconfirmed message?'))return;try{const draft=await request('/api/mail/outbox/'+encodeURIComponent(action.slice(13))+'/restore',{method:'POST',body:'{}'});await restoreDraft({...draft,deliveryUncertain:true});s.compose='float';s.overlay=null;await loadOutbox();say('DRAFT RESTORED // CHECK SENT BEFORE SENDING',true)}catch(err){say(errorText(err),true)}return}
-  if(action.startsWith('dismiss-operation:')){await replica.call('discard-rejected',{id:action.slice(18)});await loadOperations();return}
-  if(action.startsWith('restore-operation:')){if(s.draft&&!confirm('Replace the current local draft?'))return;const tx=(await replica.call('transactions')).find(tx=>tx.id===action.slice(18)&&tx.kind==='send'&&tx.status==='rejected');if(!tx)return;await restoreDraft(tx.body);await replica.call('discard-rejected',{id:tx.id});s.compose='float';s.overlay=null;draw();return}
-  if(action.startsWith('retry-rename:')||action.startsWith('cancel-rename:')){const cancel=action.startsWith('cancel-'),id=action.slice(13+(cancel?1:0));try{await request('/api/mail/operations/'+encodeURIComponent(id)+'/'+(cancel?'cancel':'retry'),{method:'POST',body:'{}'});await loadOperations();say(cancel?'RENAME CANCELLED':'RENAME RECOVERY QUEUED')}catch(err){say('Rename already changed. Refresh and retry recovery.',true)}return}
+  if(action.startsWith('restore-send:')||action.startsWith('cancel-send:')){
+    const restoring=action.startsWith('restore-'),id=action.slice(restoring?13:12),job=(s.outbox||[]).find(job=>job.actionId===id)||(s.toast?.sendJob?.actionId===id?s.toast.sendJob:null),entry=job&&entryFor(job)
+    if(!job||!entry||!await canRestoreDraft(entry))return
+    const draft=await requestForMailbox(entry.mailbox,'/api/mail/outbox/'+encodeURIComponent(job.id)+(restoring?'/restore':''),{method:restoring?'POST':'DELETE',body:'{}'})
+    await restoreDraft(restoring?{...draft,deliveryUncertain:true}:draft,entry);s.compose='float';s.overlay=null;await loadOutbox();say(restoring?'DRAFT RESTORED // CHECK SENT BEFORE SENDING':'SEND CANCELLED // DRAFT RESTORED',restoring);return
+  }
+  if(action.startsWith('dismiss-operation:')||action.startsWith('restore-operation:')){
+    const tx=s.localOperations?.find(tx=>tx.id===action.slice(18)),entry=tx&&entryFor(tx)
+    if(!entry)return
+    if(action.startsWith('restore-')){if(!await canRestoreDraft(entry))return;await restoreDraft(tx.body,entry);s.compose='float';s.overlay=null}
+    await entry.client.call('discard-rejected',{id:tx.id});await loadOperations();return
+  }
+  if(action.startsWith('retry-rename:')||action.startsWith('cancel-rename:')){
+    const cancel=action.startsWith('cancel-'),op=s.renames?.find(op=>op.actionId===action.slice(cancel?14:13));if(!op)return
+    try{await requestForMailbox(mailboxFor(op),'/api/mail/operations/'+encodeURIComponent(op.id)+'/'+(cancel?'cancel':'retry'),{method:'POST',body:'{}'});await loadOperations();say(cancel?'RENAME CANCELLED':'RENAME RECOVERY QUEUED')}catch(err){say('Rename already changed. Refresh and retry recovery.',true)}return
+  }
   if(action.startsWith('edit-rule:')){editRule(Number(action.slice(10)));return}
-  if(action.startsWith('toggle-rule:')){const index=Number(action.slice(12));await savePreference('rules',s.prefs.rules.map((rule,i)=>i===index?{...rule,enabled:!rule.enabled}:rule));return}
+  if(action.startsWith('toggle-rule:')){const index=Number(action.slice(12));await savePreference('rules',settingPrefs().rules.map((rule,i)=>i===index?{...rule,enabled:!rule.enabled}:rule));return}
   if(action.startsWith('rule-remove-condition:')||action.startsWith('rule-remove-action:')){const condition=action.startsWith('rule-remove-condition:'),index=Number(action.slice(condition?22:19));s.ruleEditor[condition?'conditions':'actions'].splice(index,1);queueRulePreview();draw();return}
-  if(action.startsWith('retry-rule:')){try{await request('/api/mail/rules/jobs/'+encodeURIComponent(action.slice(11))+'/retry',{method:'POST',body:'{}'});await loadRules()}catch(err){say(errorText(err),true)}return}
+  if(action.startsWith('retry-rule:')){try{await settingsRequest('/api/mail/rules/jobs/'+encodeURIComponent(action.slice(11))+'/retry',{method:'POST',body:'{}'});await loadRules()}catch(err){say(errorText(err),true)}return}
   if(action.startsWith('disable-push:')){await disablePush(action.slice(13));return}
   if(action.startsWith('suggest-identity:')){s.identityIndex=-1;s.identityForm={address:action.slice(17),name:'',signature:''};draw();return}
-  if(action.startsWith('edit-identity:')){const index=Number(action.slice(14));s.identityIndex=index>=0?index:-1;s.identityForm=index>=0?{...s.prefs.identities[index]}:{address:index===-2?s.account.mailbox.address:'',name:'',signature:''};draw();return}
-  if(action.startsWith('remove-identity:')){if(!window.confirm('Remove this sender identity?'))return;await savePreference('identities',s.prefs.identities.filter((_,index)=>index!==Number(action.slice(16))));return}
+  if(action.startsWith('edit-identity:')){const index=Number(action.slice(14));s.identityIndex=index>=0?index:-1;s.identityForm=index>=0?{...settingPrefs().identities[index]}:{address:index===-2?settingsEntry().mailbox.address:'',name:'',signature:''};draw();return}
+  if(action.startsWith('remove-identity:')){if(!window.confirm('Remove this sender identity?'))return;await savePreference('identities',settingPrefs().identities.filter((_,index)=>index!==Number(action.slice(16))));return}
   if(action.startsWith('revoke-client:')){if(!window.confirm('Revoke this MCP client’s access?'))return;try{await request('/api/clients/'+encodeURIComponent(action.slice(14)),{method:'DELETE'});await loadSettings('agents');say('CLIENT ACCESS REVOKED')}catch(err){say(errorText(err),true)}return}
-  if(action.startsWith('undo-activity:')){try{await request('/api/mail/activity/'+action.slice(14)+'/undo',{method:'POST',body:'{}'});await loadSettings('agents');say('AGENT CHANGE UNDONE')}catch(err){say(errorText(err),true)}return}
+  if(action.startsWith('undo-activity:')){const change=s.agentChanges?.find(change=>change.actionId===action.slice(14));if(!change||!mailboxFor(change))return;try{await requestForMailbox(mailboxFor(change),'/api/mail/activity/'+change.syncId+'/undo',{method:'POST',body:'{}'});await loadSettings('agents');say('AGENT CHANGE UNDONE')}catch(err){say(errorText(err),true)}return}
   if(action.startsWith('edit-key:')){s.keyEdit=action.slice(9);draw();return}
-  if(action.startsWith('cancel-send:')){try{const draft=await request('/api/mail/outbox/'+encodeURIComponent(action.slice(12)),{method:'DELETE',body:'{}'});await restoreDraft(draft);s.compose='float';s.overlay=null;await loadOutbox();say('SEND CANCELLED // DRAFT RESTORED')}catch(err){say(errorText(err),true)}return}
-  if(action.startsWith('toggle-original:')){const key=action.slice(16),on=s.originals?.includes(key);s.originals=on?s.originals.filter(id=>id!==key):[...(s.originals||[]),key];draw();if(!on&&s.prefs.remoteContent!=='original'&&s.bodies[key]?.remoteImages?.length&&!s.bodies[key].remoteAttempted)loadRemote(key);return}
+  if(action.startsWith('toggle-original:')){const key=action.slice(16),on=s.originals?.includes(key);s.originals=on?s.originals.filter(id=>id!==key):[...(s.originals||[]),key];draw();if(!on&&(entryFor(s.bodies[key])?.prefs||s.prefs).remoteContent!=='original'&&s.bodies[key]?.remoteImages?.length&&!s.bodies[key].remoteAttempted)loadRemote(key);return}
   if(action.startsWith('manage-folder:')){s.managedFolder=s.renameFolder=action.slice(14);s.overlay='folder-settings';draw();return}
   if(action.startsWith('win:')){const [,w,op]=action.split(':');setWin(w,op);draw();return}
-  if(action.startsWith('go:')){s.view='mail';s.search='';s.q='';replica?.call('cancel-search');s.overlay=null;s.filter='all';await loadFolder(action.slice(3));return}
+  if(action.startsWith('go:')){s.view='mail';s.search='';s.q='';pool.cancelSearch().catch(()=>{});s.overlay=null;s.filter='all';await loadFolder(action.slice(3));return}
   if(action.startsWith('settings:')){s.view='settings';s.tab=action.slice(9);s.overlay=null;draw();loadSettings(s.tab);return}
   const m=current(s)
   switch(action){
     case'retry-start':await start();return
-    case'refresh':s.view='mail';await replica.call('refresh');await loadFolders();return
+    case'refresh':s.view='mail';await pool.refresh(s.scope);await loadFolders();return
     case'enter-inbox':s.enteredInbox=true;s.view='mail';draw();loadBody();return
     case'load-more':if(!s.loading)await loadFolder(s.folder,true);return
     case'retry-body':loadBody(true);return
@@ -463,12 +685,7 @@ async function act(action){
     case'open':if(m?.f==='drafts'){await editDraft();return}s.focus='reader';s.mobilePane='reader';s.picked=[];await markOpenedRead();break
     case'edit-draft':await editDraft();return
     case'back':s.focus='list';s.mobilePane='list';break
-    case'archive':case'trash':case'junk':{
-      if(action==='trash'&&role(targetFolder(s,s.folder))==='trash'){if(!window.confirm('Permanently delete the selected messages? This cannot be undone.'))return;await mutate('delete',{permanent:true});return}
-      const folder=targetFolder(s,action==='trash'?'trash':action)
-      if(!s.folders.includes(folder)){say(`Create the ${folder} folder before moving messages.`,true);return}
-      await mutate('move',{target:folder});return
-    }
+    case'archive':case'trash':case'junk':await mutate('move',{targetRole:action});return
     case'read':case'unread':await mutate('read',{read:action==='read'},m=>({read:!m.un}));return
     case'flag':await mutate('flag',{color:m?.fl?'':'red'},m=>({color:m.fl||''}));return
     case'select-all':s.picked=visible(s).map(mail=>mail.id);break
@@ -477,13 +694,13 @@ async function act(action){
     case'filter-files':s.filter='att';s.cur=0;draw();loadFolder(s.folder,false,true);return
     case'extend-next':case'extend-prev':{const rows=visible(s),next=Math.max(0,Math.min(rows.length-1,s.cur+(action==='extend-next'?1:-1)));s.picked=[...new Set([...s.picked,rows[s.cur]?.id,rows[next]?.id].filter(Boolean))];s.cur=next;revealRow(rows,s);draw();loadBody();return}
     case'select':if(m)s.picked=s.picked.includes(m.id)?s.picked.filter(id=>id!==m.id):[...s.picked,m.id];break
-    case'undo':{const mutations=undoStack.pop();if(!mutations)return;try{await Promise.all(mutations.map(m=>inflightTransactions.get(m.originalTransaction)).filter(Boolean));await replica.call('queue-batch',{transactions:mutations.map(body=>({path:'/api/mail/mutate',body,kind:'mutation'})),undoStack});wakeReplay();await loadFolder(s.folder,false,true);say(s.offline?'UNDO QUEUED LOCALLY':'UNDO QUEUED')}catch(err){undoStack=await replica.call('get',{store:'settings',key:'undo'}).catch(()=>[])||[];say(errorText(err),true)}return}
-    case'compose':if(!s.draft)newDraft();else{s.compose='float';draw()}return
-    case'reply':case'reply-all':case'forward':newDraft(action);return
+    case'undo':await undoMutation();return
+    case'compose':if(!s.draft)await newDraft();else{s.compose='float';draw()}return
+    case'reply':case'reply-all':case'forward':await newDraft(action);return
     case'restore-compose':s.compose='float';break
     case'min-compose':s.compose=null;break
     case'full-compose':s.compose=s.compose==='full'?'float':'full';break
-    case'discard-draft':if(window.confirm('Discard this draft?')){clearTimeout(draftTimer);if(savingDraft){say('Wait for the current save to finish.');return}const payload=composePayload();if(payload.draftId)await replica.call('queue',{path:'/api/mail/mutate',body:{op:'delete',folder:payload.draftFolder,id:payload.draftId,validity:payload.draftValidity,permanent:true},kind:'mutation'});s.compose=null;s.draft=null;await replica?.call('remove',{store:'drafts',key:'current'})}break
+    case'discard-draft':if(window.confirm('Discard this draft?')){clearTimeout(draftTimer);if(savingDraft||s.changingFrom){say('Wait for the current draft action to finish.');return}const payload=composePayload(),client=clientFor(s.draft);if(payload.draftId)await client.call('queue',{path:'/api/mail/mutate',body:{op:'delete',folder:payload.draftFolder,id:payload.draftId,validity:payload.draftValidity,permanent:true},kind:'mutation'});s.compose=null;s.draft=null;await client?.call('remove',{store:'drafts',key:'current'})}break
     case'attach':document.getElementById('attachment-input')?.click();return
     case'format':if(!s.draft.html){s.draft.html=true;s.draft.body='<p>'+esc(s.draft.body||'').replace(/\n/g,'<br>')+'</p>'}s.formatting=!s.formatting;draw();return
     case'toggle-cc':s.draft.ccVisible=true;break
@@ -492,30 +709,31 @@ async function act(action){
     case'palette':s.overlay='palette';s.pal='';s.palI=0;break
     case'help':s.overlay=s.overlay==='help'?null:'help';break
     case'search':s.view='mail';s.mobilePane='list';s.overlay='search';s.q=s.search;break
-    case'search-retry':await replica.call('remote-search',{search:s.search,retry:true});return
+    case'search-retry':await pool.remoteSearch(s.scope,s.search,true);return
     case'clear-search':s.overlay=null;searchMail('');return
-    case'move':s.overlay='move';s.pickI=0;s.pickQuery='';break
+    case'move':if(!m)return;s.overlay='move';s.pickI=0;s.pickQuery='';break
     case'flagc':s.overlay='flag';s.pickI=0;break
-    case'new-folder':s.overlay='new-folder';s.folderName='';break
+    case'new-folder':if(s.scope===ALL_MAILBOXES)return;s.overlay='new-folder';s.folderName='';break
     case'delete-folder':{if(s.folderBusy)return;const folder=s.managedFolder;if(!window.confirm(`Delete the empty folder “${folder}”?`))return;s.folderBusy=true;draw();try{await request('/api/mail/mutate',{method:'POST',body:JSON.stringify({op:'deleteFolder',folder,validity:s.folderInfo?.find(info=>info.name===folder)?.uidValidity})});s.overlay=null;if(s.folder===folder)await loadFolder('inbox');await loadFolders();say('FOLDER DELETED')}catch(err){say('Folder could not be deleted. Empty it first, then try again.',true)}finally{s.folderBusy=false;draw()}return}
     case'close-overlay':s.overlay=null;break
     case'preview-prev':case'preview-next':await previewAttachment(s.preview.index+(action==='preview-prev'?-1:1));return
     case'preview-page-prev':case'preview-page-next':await previewPDFPage(s.preview.page+(action==='preview-page-prev'?-1:1));return
-    case'preview-download':{const file=s.preview?.files[s.preview.index];if(file)try{await downloadAttachment(file.href,file.filename)}catch(err){say(errorText(err),true)}return}
+    case'preview-download':{const file=s.preview?.files[s.preview.index];if(file)try{await downloadAttachment(file.href,file.filename,mailboxFor(file))}catch(err){say(errorText(err),true)}return}
     case'install':if(s.installEvent){await s.installEvent.prompt();s.installEvent=null}else say('Use your browser’s Install app or Add to Home Screen action.');return
     case'outbox':s.overlay='outbox';await loadOutbox();break
     case'operations':s.overlay='operations';await loadOperations();break
-    case'retry-operations':await replica.call('retry');await loadOperations();break
+    case'retry-operations':await pool.retry(s.scope);await loadOperations();break
     case'refresh-operations':await loadOperations();break
     case'schedule-send':s.overlay='schedule-send';break
     case'snooze':if(!m)return;s.overlay='snooze';s.pickI=0;break
     case'unsnooze':await mutate('unsnooze');return
     case'settings':s.view='settings';s.tab='account';s.overlay=null;loadSettings(s.tab);break
-    case'rule-from-message':if(!m)return;s.view='settings';s.tab='rules';s.overlay=null;editRule(-1);s.ruleEditor.conditions=[{field:'from',match:'equals',value:m.em}];draw();queueRulePreview();return
+    case'rule-from-message':if(!m)return;s.settingsMailbox=m.mailbox;s.view='settings';s.tab='rules';s.overlay=null;editRule(-1);s.ruleEditor.conditions=[{field:'from',match:'equals',value:m.em}];draw();queueRulePreview();return
     case'close-identity':s.identityForm=null;break
     case'revoke-sessions':try{await request('/api/sessions',{method:'DELETE'});await loadSettings('account');say('OTHER BROWSERS SIGNED OUT')}catch(err){say(errorText(err),true)}return
     case'mail':s.view='mail';s.mobilePane='list';break
-    case'relink':openLink('relink');break
+    case'relink':openLink('relink',s.account.mailbox);break
+    case'dismiss-auth':s.dismissedAuth=s.perMailbox.find(box=>box.phase==='auth_failed'&&(s.scope===ALL_MAILBOXES||box.mailbox.address===s.scope))?.mailboxKey;break
     case'add-mailbox':openLink('add');break
     case'cancel-link':s.view='settings';s.tab='account';s.linkError='';loadSettings(s.tab);break
     case'theme':await savePreference('theme',s.theme==='light'?'dark':'light');return
@@ -527,14 +745,13 @@ async function act(action){
     case'rule-add-action':s.ruleEditor.actions.push({action:'read',target:''});queueRulePreview();break
     case'rule-preview':await previewRule();return
     case'refresh-rules':await loadRules();return
-    case'delete-rule':if(!confirm('Delete this rule?'))return;if(await savePreference('rules',s.prefs.rules.filter(rule=>rule.id!==s.ruleEditor.id))){s.ruleEditor=null;draw()}return
+    case'delete-rule':if(!confirm('Delete this rule?'))return;if(await savePreference('rules',settingPrefs().rules.filter(rule=>rule.id!==s.ruleEditor.id))){s.ruleEditor=null;draw()}return
     case'enable-push':await enablePush();return
-    case'quiet-hours':s.quietStart=s.prefs.quietStart;s.quietEnd=s.prefs.quietEnd;s.overlay='quiet-hours';break
-    case'clear-cache':await replica.call('clear-bodies');say('BODY CACHE CLEARED');return
+    case'quiet-hours':s.quietStart=settingPrefs().quietStart;s.quietEnd=settingPrefs().quietEnd;s.overlay='quiet-hours';break
+    case'clear-cache':await Promise.all(pool.resolveTargets(s.scope).map(entry=>entry.client.call('clear-bodies')));say('BODY CACHE CLEARED');return
     case'toggle-tracking':await savePreference('stripTracking',!s.prefs.stripTracking);return
     case'manage-senders':s.allowedSendersText=(s.prefs.allowedSenders||[]).join('\n');s.overlay='allowed-senders';break
     case'unsubscribe':s.unsubscribe={header:m.unsubscribe,from:m.who};s.overlay='unsubscribe';break
-    case'unlink':await unlinkMailbox();return
     case'logout':await logout();return
   }
   draw()
@@ -542,14 +759,14 @@ async function act(action){
 root.addEventListener('submit',async e=>{
   e.preventDefault()
   if(e.target.id==='rule-form'){await saveRule();return}
-  if(e.target.id==='quiet-hours-form'){const patch={quietStart:s.quietStart,quietEnd:s.quietEnd};try{await request('/api/mail/preferences',{method:'PATCH',body:JSON.stringify(patch)});Object.assign(s.prefs,patch);s.overlay=null;draw()}catch(err){say(errorText(err),true)}return}
+  if(e.target.id==='quiet-hours-form'){const patch={quietStart:s.quietStart,quietEnd:s.quietEnd};try{await settingsRequest('/api/mail/preferences',{method:'PATCH',body:JSON.stringify(patch)});Object.assign(settingPrefs(),patch);s.overlay=null;draw()}catch(err){say(errorText(err),true)}return}
   if(e.target.id==='allowed-senders-form'){const senders=new FormData(e.target).get('senders').split(/[\n,;]/).map(value=>value.trim().toLowerCase()).filter(Boolean);if(await savePreference('allowedSenders',[...new Set(senders)])){s.overlay=null;draw()}return}
   if(e.target.id==='link-form'){await linkAccount(e.target);return}
   if(e.target.id==='compose-form')await sendDraft()
   if(e.target.id==='schedule-form'){const time=new Date(new FormData(e.target).get('send-at'));if(!Number.isFinite(+time)||time<=new Date()){say('Choose a future send time.',true);return}s.sendAt=time.toISOString();s.overlay=null;await sendDraft()}
   if(e.target.id==='snooze-form'){const time=new Date(new FormData(e.target).get('snooze-at'));if(!Number.isFinite(+time)||time<=new Date()){say('Choose a future snooze time.',true);return}await mutate('snooze',{until:time.toISOString()})}
   if(e.target.id==='identity-form'){
-    const data=new FormData(e.target),identity={address:data.get('identity-address').trim().toLowerCase(),name:data.get('identity-name').trim(),signature:data.get('identity-signature')},identities=[...s.prefs.identities||[]]
+    const data=new FormData(e.target),identity={address:data.get('identity-address').trim().toLowerCase(),name:data.get('identity-name').trim(),signature:data.get('identity-signature')},identities=[...settingPrefs().identities||[]]
     if(s.identityIndex>=0)identities[s.identityIndex]=identity;else identities.push(identity)
     s.identityForm=null;await savePreference('identities',identities)
   }
@@ -562,7 +779,7 @@ root.addEventListener('submit',async e=>{
     if(s.folderBusy)return
     const folder=s.managedFolder,target=new FormData(e.target).get('rename-folder').trim(),delimiter=s.folderInfo?.find(info=>info.name===folder)?.delimiter||'/'
     if(target===folder){s.overlay=null;draw();return}
-    s.folderBusy=true;draw();try{await request('/api/mail/mutate',{method:'POST',body:JSON.stringify({op:'renameFolder',folder,target,validity:s.folderInfo?.find(info=>info.name===folder)?.uidValidity})});s.overlay=null;await replica.call('remap-folder',{from:folder,to:target,delimiter});await replica.call('refresh');await loadFolders();say('FOLDER RENAMED')}catch(err){say('Folder could not be renamed. '+errorText(err),true)}finally{s.folderBusy=false;draw()}
+    s.folderBusy=true;draw();try{await request('/api/mail/mutate',{method:'POST',body:JSON.stringify({op:'renameFolder',folder,target,validity:s.folderInfo?.find(info=>info.name===folder)?.uidValidity})});s.overlay=null;await activeClient().call('remap-folder',{from:folder,to:target,delimiter});await pool.refresh(s.scope);await loadFolders();say('FOLDER RENAMED')}catch(err){say('Folder could not be renamed. '+errorText(err),true)}finally{s.folderBusy=false;draw()}
   }
 })
 root.addEventListener('input',e=>{
@@ -579,7 +796,7 @@ root.addEventListener('input',e=>{
   if(el.id==='allowed-senders')s.allowedSendersText=el.value
   if(el.name==='send-at')s.scheduleAt=el.value
   if(el.name?.startsWith('identity-'))s.identityForm[el.name.slice(9)]=el.value
-  if(el.id.startsWith('draft-')){s.draft[el.name||el.dataset.field]=el.isContentEditable?el.innerHTML:el.value;draftChanged().catch(err=>say('Draft could not be saved locally: '+errorText(err),true));if(['to','cc','bcc'].includes(el.name)){const text=el.value,token=text.split(/[,;]+/).at(-1).trim();replica.call('contacts',{query:token}).then(contacts=>{if(s.draft?.[el.name]!==text)return;s.contacts=contacts.map(value=>text.slice(0,text.length-text.split(/[,;]+/).at(-1).length)+value);draw()}).catch(()=>{})}}
+  if(s.draft&&el.id.startsWith('draft-')&&el.id!=='draft-from'){s.draft[el.name||el.dataset.field]=el.isContentEditable?el.innerHTML:el.value;draftChanged().catch(err=>say('Draft could not be saved locally: '+errorText(err),true));if(['to','cc','bcc'].includes(el.name)){const text=el.value,token=text.split(/[,;]+/).at(-1).trim();pool.contacts(s.draft.mailboxKey,token).then(contacts=>{if(s.draft?.[el.name]!==text)return;s.contacts=contacts.map(value=>text.slice(0,text.length-text.split(/[,;]+/).at(-1).length)+value);draw()}).catch(()=>{})}}
 })
 root.addEventListener('paste',e=>{if(e.target.closest('[contenteditable]')){e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'))}})
 root.addEventListener('change',e=>{
@@ -588,12 +805,9 @@ root.addEventListener('change',e=>{
   if(e.target.matches('select[data-rule-field]')&&s.ruleEditor){const el=e.target,entry=s.ruleEditor[el.dataset.ruleGroup][Number(el.dataset.ruleIndex)];entry[el.dataset.ruleField]=el.value;if(el.dataset.ruleField==='action')entry.target=el.value==='flag'?'red':'';queueRulePreview();draw();return}
   if(e.target.id==='allowed-senders'){s.allowedSendersText=e.target.value;return}
   if(e.target.id==='attachment-input'){attachFiles(e.target.files);return}
-  if(e.target.id==='draft-from'){
-    const old=s.draft.signature||'',identity=s.prefs.identities?.find(identity=>identity.address===e.target.value)
-    s.draft.from=e.target.value;s.draft.signature=identity?.signature||''
-    if(!s.draft.html){if(old&&s.draft.body.endsWith(old))s.draft.body=s.draft.body.slice(0,-old.length).trimEnd();if(s.draft.signature)s.draft.body+='\n\n'+s.draft.signature}
-    draftChanged().catch(err=>say(errorText(err),true));draw()
-  }
+  if(e.target.id==='draft-from'){changeFrom(e.target.value).catch(report);return}
+  if(e.target.id==='mobile-mailbox'){switchMailbox(e.target.value).catch(report);return}
+  if(e.target.id==='mobile-folder')act('go:'+e.target.value).catch(report)
 })
 root.addEventListener('pointerdown',()=>{pointerBusy=true})
 const finishPointer=()=>setTimeout(()=>{pointerBusy=false;if(drawPending){drawPending=false;draw()}},0)
@@ -604,7 +818,7 @@ root.addEventListener('click',e=>{
   if(Date.now()<s.suppressClickUntil){e.preventDefault();return}
   const searchChip=e.target.closest('[data-search-remove]');if(searchChip){const tokens=searchTokens(s.search);tokens.splice(Number(searchChip.dataset.searchRemove),1);searchMail(tokens.join(' '));return}
   const remote=e.target.closest('[data-remote]');if(remote){loadRemote(remote.dataset.remote);return}
-  const attachment=e.target.closest('[data-attachment]');if(attachment){e.preventDefault();const links=[...attachment.closest('.files').querySelectorAll('[data-attachment]')].map(link=>({href:link.getAttribute('href'),filename:link.dataset.attachment}));previewAttachment(links.findIndex(link=>link.href===attachment.getAttribute('href')),links);return}
+  const attachment=e.target.closest('[data-attachment]');if(attachment){e.preventDefault();const links=[...attachment.closest('.files').querySelectorAll('[data-attachment]')].map(link=>({href:link.getAttribute('href'),filename:link.dataset.attachment,mailboxKey:link.dataset.mailboxKey}));previewAttachment(links.findIndex(link=>link.href===attachment.getAttribute('href')),links);return}
   const snooze=e.target.closest('[data-snooze]');if(snooze){chooseSnooze(snooze.dataset.snooze);return}
   const manageFolder=e.target.closest('[data-manage-folder]');if(manageFolder){s.managedFolder=manageFolder.dataset.manageFolder;s.renameFolder=s.managedFolder;s.overlay='folder-settings';draw();return}
   const actionMessage=e.target.closest('[data-message-index]');if(actionMessage)s.cur=Number(actionMessage.dataset.messageIndex)
@@ -640,8 +854,8 @@ function prepareBodyHTML(body){
 async function loadRemoteAutomatically(){
  const mail=current(s);if(!mail)return
  for(const m of mail.threadMessages?.map(raw=>message(raw,raw.folder))||[mail]){
-  const body=s.bodies[m.bodyKey||m.id]
-  if(body?.remoteImages?.length&&!body.remoteLoading&&!body.remoteAttempted&&(['proxy','original'].includes(s.prefs.remoteContent)||s.prefs.allowedSenders?.some(sender=>sender.toLowerCase()===m.em.toLowerCase())))loadRemote(m.id)
+  const body=s.bodies[m.id],prefs=entryFor(m)?.prefs||{}
+  if(body?.remoteImages?.length&&!body.remoteLoading&&!body.remoteAttempted&&(['proxy','original'].includes(prefs.remoteContent)||prefs.allowedSenders?.some(sender=>sender.toLowerCase()===m.em.toLowerCase())))loadRemote(m.id)
  }
 }
 async function loadRemote(key){
@@ -652,7 +866,7 @@ async function loadRemote(key){
   for(const image of body.remoteImages||[]){
    if(s.bodies[key]!==body)return
    if(body.loadedImages[image.id])continue
-   try{const blob=await proxyImage(image.url);if(s.bodies[key]!==body)return
+   try{const blob=await proxyImage(image.url,mailboxFor(body));if(s.bodies[key]!==body)return
    if(bytes+blob.size>40*1024*1024){body.remoteError='Remote images exceed the 40 MB message limit.';break}
    bytes+=blob.size;body.loadedImages[image.id]='data:'+blob.type+';base64,'+await base64File(blob)}catch{failures++}
   }
@@ -665,7 +879,7 @@ async function previewAttachment(index,files=s.preview?.files){
   s.preview?.pdf?.destroy().catch(()=>{})
  const p=s.preview={files,index,loading:true};s.overlay='preview';draw()
  try{
-  const blob=await attachmentBlob(files[index].href+'&preview=1')
+  const blob=await attachmentBlob(files[index].href+'&preview=1',mailboxFor(files[index]))
   if(s.preview!==p)return
   p.mime=blob.type.split(';')[0];p.size=blob.size
   if(/^image\/(png|jpeg|gif|webp)$/.test(p.mime))p.url=URL.createObjectURL(blob)
@@ -683,7 +897,7 @@ async function previewPDFPage(number){
  try{const rendered=await p.pdf.render(number);if(s.preview===p){p.page=number;p.url=rendered.url;p.pdfText=rendered.text}}
  catch(err){if(s.preview===p)p.error=errorText(err)}finally{if(s.preview===p){p.loading=false;draw()}}
 }
-async function choose(value){const overlay=s.overlay;s.overlay=null;if(overlay==='flag')await mutate('flag',{color:value},m=>({color:m.fl||''}));else await mutate('move',{target:value})}
+async function choose(value){const overlay=s.overlay;s.overlay=null;if(overlay==='flag')await mutate('flag',{color:value},m=>({color:m.fl||''}));else{const entry=entryFor(current(s)),folder=entry?.folderInfo.find(folder=>folder.name===value),name=folder?.role||role(value);await mutate('move',SYSTEM_FOLDERS.some(([key])=>key===name)?{targetRole:name}:{target:value})}}
 async function chooseSnooze(key){const option=snoozeOptions().find(option=>option.key===key);if(!option)return;if(key==='custom'){s.overlay='snooze-date';draw();return}await mutate('snooze',{until:option.date?.toISOString()||null})}
 window.addEventListener('keydown',e=>{
  if(s.leaving||!s.account?.connected||s.view==='link')return
@@ -693,7 +907,7 @@ window.addEventListener('keydown',e=>{
   const dialog=root.querySelector('[role="dialog"][aria-modal="true"]')
   if(dialog){const controls=[...dialog.querySelectorAll('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href],[tabindex="0"]')].filter(el=>el.getClientRects().length),first=controls[0],last=controls.at(-1);if(!first){e.preventDefault();dialog.focus();return}if(e.shiftKey&&(!dialog.contains(document.activeElement)||document.activeElement===first)||!e.shiftKey&&(!dialog.contains(document.activeElement)||document.activeElement===last)){e.preventDefault();(e.shiftKey?last:first).focus();return}}
  }
- const key=e.key,meta=e.metaKey||e.ctrlKey,typing=e.target.matches('input,textarea,[contenteditable="true"]'),stroke=keyStroke(e),bindings=keyBindings(s.prefs)
+ const key=e.key,meta=e.metaKey||e.ctrlKey,typing=e.target.matches('input,textarea,select,[contenteditable="true"]'),stroke=keyStroke(e),bindings=keyBindings(s.prefs)
  if(s.keyEdit){if(key==='Escape'){e.preventDefault();s.keyEdit=null;draw();return}if(stroke){e.preventDefault();rebindKey(stroke)}return}
  if(stroke===bindings.settings){e.preventDefault();act('settings');return}
  if(s.compose&&stroke===bindings.send){e.preventDefault();sendDraft();return}
@@ -707,7 +921,7 @@ window.addEventListener('keydown',e=>{
     if(key==='Enter'){e.preventDefault();const command=options[s.palI];s.overlay=null;if(command)act(command[1]);else{searchMail(s.pal)}}return
   }
   if(s.overlay==='move'||s.overlay==='flag'||s.overlay==='snooze'){
-    const options=s.overlay==='snooze'?snoozeOptions().map(option=>option.key):s.overlay==='flag'?COLORS:s.folders.filter(f=>f.toLowerCase().includes(s.pickQuery.toLowerCase()))
+    const options=s.overlay==='snooze'?snoozeOptions().map(option=>option.key):s.overlay==='flag'?COLORS:s.moveFolders.filter(f=>f.toLowerCase().includes(s.pickQuery.toLowerCase()))
     if(key==='ArrowDown'||key==='ArrowUp'){e.preventDefault();s.pickI=options.length?(s.pickI+(key==='ArrowDown'?1:-1)+options.length)%options.length:0;draw()}
     if(key==='Enter'||!typing&&/^[1-9]$/.test(key)){e.preventDefault();const value=options[key==='Enter'?s.pickI:Number(key)-1];if(value){if(s.overlay==='snooze')chooseSnooze(value);else choose(value)}}return
   }
@@ -767,7 +981,7 @@ root.addEventListener('dragstart',event=>{
   const row=event.target.closest('.row');if(!row)return
   const m=visible(s)[Number(row.dataset.i)];if(!m||m.pendingLocation){event.preventDefault();return}
   s.cur=Number(row.dataset.i);dragKeys=s.picked.includes(m.id)?[...s.picked]:[m.id]
-  event.dataTransfer.setData('application/x-terminal-mail',JSON.stringify({account:replicaAccount,keys:dragKeys}));event.dataTransfer.effectAllowed='move'
+  event.dataTransfer.setData('application/x-terminal-mail',JSON.stringify({account:s.account.email,scope:s.scope,keys:dragKeys}));event.dataTransfer.effectAllowed='move'
   const blank=document.createElement('canvas');blank.width=blank.height=1;event.dataTransfer.setDragImage(blank,0,0)
   dragGhost=document.createElement('div');dragGhost.className='dragghost';dragGhost.textContent=`${dragKeys.length} CONVERSATION${dragKeys.length===1?'':'S'}`;document.body.append(dragGhost);dragGhost.style.left=event.clientX+12+'px';dragGhost.style.top=event.clientY+12+'px'
 })
@@ -781,55 +995,63 @@ root.addEventListener('dragover',event=>{
 root.addEventListener('drop',async event=>{
   const folder=event.target.closest('[data-f]');if(!folder||!event.dataTransfer.types.includes('application/x-terminal-mail')){endDrag();return}
   event.preventDefault();let payload;try{payload=JSON.parse(event.dataTransfer.getData('application/x-terminal-mail'))}catch{endDrag();return}
-  if(payload.account!==replicaAccount||!Array.isArray(payload.keys)||['vip','flagged'].includes(folder.dataset.f)){endDrag();return}
+  if(payload.account!==s.account.email||payload.scope!==s.scope||!Array.isArray(payload.keys)||['vip','flagged'].includes(folder.dataset.f)){endDrag();return}
   s.picked=s.msgs.filter(m=>payload.keys.includes(m.id)).map(m=>m.id);endDrag();if(!s.picked.length)return
   if(folder.dataset.f==='snoozed'){s.overlay='snooze';s.pickI=0;draw();return}
-  await mutate('move',{target:targetFolder(s,folder.dataset.f)})
+  await mutate('move',SYSTEM_FOLDERS.some(([key])=>key===folder.dataset.f)?{targetRole:folder.dataset.f}:{target:folder.dataset.f})
 })
 document.addEventListener('dragend',endDrag)
 window.addEventListener('offline',()=>{s.offline=true;draw()})
-window.addEventListener('online',()=>{s.offline=false;replica?.call('retry');if(s.account?.connected){loadFolder(s.folder,false,true);if(s.search)replica?.call('remote-search',{search:s.search});if(s.draft)saveDraft()}})
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&s.account?.connected)replica?.call('retry')})
-window.addEventListener('storage',event=>{
+window.addEventListener('online',()=>{s.offline=false;if(s.account?.connected){pool.retry(s.scope).catch(report);loadFolder(s.folder,false,true);if(s.search)pool.remoteSearch(s.scope,s.search).catch(report);if(s.draft)saveDraft()}})
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&s.account?.connected)pool.retry(ALL_MAILBOXES).catch(report)})
+window.addEventListener('storage',async event=>{
  if(!s.account?.connected||s.busy||s.leaving||event.key!==mailboxCacheKey(s.account.email)||!event.newValue)return
- const mailboxes=JSON.parse(event.newValue)
- if(!mailboxes.some(mailbox=>sameMailbox(mailbox,s.account.mailbox)))reloadMailbox(mailboxes[0])
- else {s.account.mailboxes=mailboxes;draw()}
+ try{
+  const mailboxes=JSON.parse(event.newValue),account={...s.account,connected:!!mailboxes.length,mailboxes},same=mailboxes.some(mailbox=>sameMailbox(mailbox,s.account.mailbox))
+  if(same&&(s.scope!==ALL_MAILBOXES||mailboxes.length>1)){
+    s.account=account;pool.sync(account,receive);if(s.draft&&!entryFor(s.draft)){clearTimeout(draftTimer);s.draft=null;s.compose=null}
+    if(!pool.forAddress(s.settingsMailbox)){s.settingsMailbox=s.account.mailbox.address;s.identityForm=null;s.ruleEditor=null;if(perMailboxTab())loadSettings(s.tab)}
+    await loadFolders();loadOutbox();return
+  }
+  if(s.draft&&mailboxes.some(box=>mailboxKey(box)===s.draft.mailboxKey))await persistDraft()
+  s.view='mail';await useAccount(account,s.scope===ALL_MAILBOXES?s.scope:mailboxes[0]?.address)
+ }catch(err){report(err)}
 })
-window.addEventListener('pagehide',()=>replica?.close())
+window.addEventListener('pagehide',()=>pool.close())
 window.addEventListener('resize',()=>{cancelAnimationFrame(listFrame);listFrame=requestAnimationFrame(draw)})
-window.addEventListener('pageshow',event=>{if(event.persisted&&s.account?.connected)initReplica().then(loadFolders).catch(err=>say(errorText(err),true))})
+window.addEventListener('pageshow',event=>{if(event.persisted&&s.account?.connected){pool.sync(s.account,receive);loadFolders().catch(report)}})
 window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();s.installEvent=event;draw()})
 if('serviceWorker' in navigator){
  navigator.serviceWorker.addEventListener('message',({data})=>{
-  if(data?.identity&&data.identity.owner===s.account?.email&&sameMailbox(s.account.mailbox,{address:data.identity.account,id:data.identity.mailboxId}))onReplicaEvent(data.event).catch(err=>say(errorText(err),true))
+  if(data?.identity&&data.identity.owner===s.account?.email){const entry=pool.get(mailboxKey({address:data.identity.account,id:data.identity.mailboxId}));if(entry)receive({...data.event,mailbox:entry.mailbox,mailboxKey:entry.mailboxKey})}
  })
  if(import.meta.env.PROD)navigator.serviceWorker.register('/sw.js',{type:'module'}).catch(err=>console.error('Offline shell registration failed',err))
 }
 start().then(async()=>{
  if(s.account?.connected&&params.has('notice')){try{
   const registration=await navigator.serviceWorker.ready,intent=await new Promise((resolve,reject)=>{const channel=new MessageChannel(),timer=setTimeout(()=>{channel.port1.close();reject(new Error('This notification expired.'))},5000);channel.port1.onmessage=({data})=>{clearTimeout(timer);channel.port1.close();resolve(data)};registration.active.postMessage({type:'notification-intent',id:params.get('notice')},[channel.port2])})
-  if(!intent||intent.owner!==s.account.email||!sameMailbox(s.account.mailbox,{address:intent.account,id:intent.mailboxId}))throw new Error('This notification no longer matches your mailbox.')
-  const raw=await replica.call('find-message',intent);if(!raw)throw new Error('This message has moved or is no longer available.')
-  await loadFolder(raw.folder);if(!s.msgs.some(m=>m.uid===raw.id&&m.uidValidity===raw.uidValidity))s.msgs.unshift(message(raw,raw.folder));s.cur=visible(s).findIndex(m=>m.uid===raw.id&&m.uidValidity===raw.uidValidity);s.mobilePane='reader';s.focus='reader';draw();await loadBody();if(['reply','read','archive'].includes(intent.action))await act(intent.action)
+  const entry=intent&&pool.get(mailboxKey({address:intent.account,id:intent.mailboxId}));if(!entry||intent.owner!==s.account.email)throw new Error('This notification no longer matches your mailbox.')
+  await switchMailbox(intent.account)
+  const raw=await entry.client.call('find-message',intent);if(!raw)throw new Error('This message has moved or is no longer available.')
+  await loadFolder(raw.folder);if(!s.msgs.some(m=>m.uid===raw.id&&m.uidValidity===raw.uidValidity))s.msgs.unshift(message(raw,raw.folder,entry.mailbox));s.cur=visible(s).findIndex(m=>m.uid===raw.id&&m.uidValidity===raw.uidValidity);s.mobilePane='reader';s.focus='reader';draw();await loadBody();if(['reply','read','archive'].includes(intent.action))await act(intent.action)
  }catch(err){say(errorText(err),true)}finally{history.replaceState(null,'',location.pathname)}}
- if(s.account?.connected&&params.has('mailto')){try{const url=new URL(params.get('mailto'));if(url.protocol==='mailto:'){newDraft();s.draft.to=decodeURIComponent(url.pathname);s.draft.subject=url.searchParams.get('subject')||'';s.draft.body=url.searchParams.get('body')||'';draw();replica?.call('put',{store:'drafts',key:'current',value:s.draft})}}catch{say('The mailto link could not be opened.',true)}}
+ if(s.account?.connected&&params.has('mailto')){try{const url=new URL(params.get('mailto'));if(url.protocol==='mailto:'){await newDraft();if(!s.draft)return;s.draft.to=decodeURIComponent(url.pathname);s.draft.subject=url.searchParams.get('subject')||'';s.draft.body=url.searchParams.get('body')||'';draw();await persistDraft()}}catch{say('The mailto link could not be opened.',true)}}
 })
 // Right-click menus for mail objects; inputs, links, selected text and message bodies keep the native menu.
 function menuFor(el){
   const file=el.closest('[data-attachment]'),msg=el.closest('.tm.e[data-thread-key]'),row=el.closest('.row'),folder=el.closest('[data-f]'),win=el.closest('.wt')?.closest('[data-w]')
-  if(file){const links=[...file.closest('.files').querySelectorAll('[data-attachment]')].map(link=>({href:link.getAttribute('href'),filename:link.dataset.attachment}));return {label:file.dataset.attachment,items:[['Preview','attach-preview'],['Download','attach-download']],links,index:links.findIndex(link=>link.href===file.getAttribute('href'))}}
-  if(msg){const raw=current(s)?.threadMessages?.find(m=>m.key===msg.dataset.threadKey),m=raw?message(raw,raw.folder):current(s);if(!m)return null;s.threadMessage=raw?.key;const html=s.bodies[m.bodyKey||m.id]?.bodyHTML,orig=(s.prefs.remoteContent==='original')!==!!s.originals?.includes(m.id);return {label:m.subj,items:[['Reply','reply'],['Reply all','reply-all'],['Forward','forward'],...(html?[null,[orig?'Text view':'View original','toggle-original:'+m.id]]:[])]}}
+  if(file){const links=[...file.closest('.files').querySelectorAll('[data-attachment]')].map(link=>({href:link.getAttribute('href'),filename:link.dataset.attachment,mailboxKey:link.dataset.mailboxKey}));return {label:file.dataset.attachment,items:[['Preview','attach-preview'],['Download','attach-download']],links,index:links.findIndex(link=>link.href===file.getAttribute('href'))}}
+  if(msg){const raw=current(s)?.threadMessages?.find(m=>m.key===msg.dataset.threadKey),m=raw?message(raw,raw.folder):current(s);if(!m)return null;s.threadMessage=raw?.key;const html=s.bodies[m.id]?.bodyHTML,orig=((entryFor(m)?.prefs||s.prefs).remoteContent==='original')!==!!s.originals?.includes(m.id);return {label:m.subj,items:[['Reply','reply'],['Reply all','reply-all'],['Forward','forward'],...(html?[null,[orig?'Text view':'View original','toggle-original:'+m.id]]:[])]}}
   if(row){const i=Number(row.dataset.i),m=visible(s)[i];if(!m)return null;if(s.picked.length&&!s.picked.includes(m.id))s.picked=[];s.cur=i
     return {label:m.subj,items:[['Open','open'],['Reply','reply'],['Reply all','reply-all'],['Forward','forward'],null,[m.un?'Mark as read':'Mark as unread',m.un?'read':'unread'],[m.fl?'Unflag':'Flag','flag'],['Flag color…','flagc'],m.f==='snoozed'?['Return to inbox','unsnooze']:['Snooze…','snooze'],['Move to…','move'],null,['Archive','archive'],['Junk','junk'],['Trash','trash'],null,[s.picked.includes(m.id)?'Deselect':'Select','select'],['Create rule from sender','rule-from-message']]}}
-  if(folder){const f=folder.dataset.f,custom=folder.querySelector('[data-manage-folder]');return {label:f,items:[['Open','go:'+f],...(custom?[['Rename or delete…','manage-folder:'+f]]:[]),null,['New folder…','new-folder']]}}
+  if(folder){const f=folder.dataset.f,custom=folder.querySelector('[data-manage-folder]');return {label:f,items:[['Open','go:'+f],...(custom?[['Rename or delete…','manage-folder:'+f]]:[]),...s.scope===ALL_MAILBOXES?[]:[null,['New folder…','new-folder']]]}}
   if(win&&s.desktop){const w=win.dataset.w;return {label:w,items:[['Collapse','win:'+w+':collapse'],['Dock','win:'+w+':docked'],[s.wins[w]==='max'?'Restore':'Maximize','win:'+w+':max']]}}
   return null
 }
 function openMenu(menu,x,y){pointerBusy=false;s.menu={...menu,x:Math.max(0,Math.min(x,innerWidth-230)),y:Math.max(0,Math.min(y,innerHeight-menu.items.length*24-12))};draw();root.querySelector('.ctx button')?.focus()}
 function runMenu(action,menu){
   if(action==='attach-preview'){previewAttachment(menu.index,menu.links);return}
-  if(action==='attach-download'){const file=menu.links[menu.index];downloadAttachment(file.href,file.filename).catch(err=>say(errorText(err),true));return}
+  if(action==='attach-download'){const file=menu.links[menu.index];downloadAttachment(file.href,file.filename,mailboxFor(file)).catch(err=>say(errorText(err),true));return}
   act(action).catch(err=>say(errorText(err),true))
 }
 root.addEventListener('contextmenu',e=>{

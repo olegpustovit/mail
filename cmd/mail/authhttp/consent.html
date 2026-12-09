@@ -57,18 +57,18 @@
         <div class="app-icon"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg></div>
       </div>
       <h1>Connect to {{.Name}}</h1>
-      <p class="intro">Give this app access to your iCloud Mail.</p>
+      <p class="intro">Give this app access to all of your linked iCloud and Gmail mailboxes.</p>
       <div class="account">
         <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3"/><path d="M5 21v-3a7 7 0 0 1 14 0v3"/></svg>
         <div><span class="account-label">Signed in as</span><span class="account-email">{{.Email}}</span></div>
       </div>
       <h2>This app will be able to:</h2>
       <ul>
-        <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><div><strong>Read your mail</strong><p>Search messages, browse folders and open attachments.</p></div></li>
+        <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><div><strong>Read your mail</strong><p>Search across linked mailboxes, browse folders and open attachments.</p></div></li>
         <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><div><strong>Send messages on your behalf</strong><p>Compose emails, create drafts and reply to conversations.</p></div></li>
-        <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><div><strong>Manage your mailbox</strong><p>Move and delete messages, change flags and create folders.</p></div></li>
+        <li><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg><div><strong>Manage your mailboxes</strong><p>Move and delete messages, change flags and create folders.</p></div></li>
       </ul>
-      <p class="trust">Only allow access if you trust this app. Your iCloud app-specific password is never shared with it.</p>
+      <p class="trust">Only allow access if you trust this app. Your mailbox app-specific passwords are never shared with it.</p>
       <form method="post">
         <input type="hidden" name="consent" value="{{.Token}}">
         <button type="submit" name="decision" value="deny">Cancel</button>

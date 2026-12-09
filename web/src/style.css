@@ -398,3 +398,32 @@ html,body,#root{width:100%;height:100%;min-width:320px}body{overflow:hidden}a{te
 
 #mailbox-provider{display:block;width:100%;margin-top:5px;padding:8px 10px;border:var(--frame);background:var(--paper);color:var(--ink);font:13px var(--f-mono)}
 .mailbox-address{overflow-wrap:anywhere}
+
+.mb-head{align-items:center}
+.mb-item{width:100%;text-align:left}
+.mb-addr{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.mb-tag{display:inline-block;flex:none;max-width:28%;padding:1px 3px;border:1px solid currentColor;font:500 9px/1.1 var(--f-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+.mb-item.on .mb-tag,.row.cur .mb-tag{color:inherit}
+.mb-dot{flex:none;width:7px;height:7px;border:1px solid currentColor}
+.mb-dot[data-phase=live]{background:currentColor}
+.mb-dot[data-phase=importing]{box-shadow:inset 3px 0 0 currentColor}
+.mb-dot[data-phase=auth_failed]{border-style:dashed}
+.mb-card{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:8px 16px;padding:12px 0;border-bottom:var(--hairline);font:13px var(--f-mono)}
+.mb-details{display:flex;align-items:center;flex-wrap:wrap;gap:5px 8px;min-width:0}
+.mb-details .mb-tag{max-width:none}
+.mb-details small,.mb-details .form-alert,.mb-details .mb-quota{flex-basis:100%}
+.mb-details small{color:var(--mute);font-size:11.5px}
+.mb-quota .l{display:flex;justify-content:space-between;gap:8px;font:500 10px var(--f-mono);margin-bottom:4px}
+.mb-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+.mb-segment{display:flex;flex-wrap:wrap;align-self:start;max-width:100%;width:fit-content}
+.mb-segment button{max-width:100%;overflow-wrap:anywhere;white-space:normal;text-transform:none;text-align:left;min-height:26px}
+.sc .ss h3{flex-wrap:wrap}
+.sc .kvs code,.reader .rhead .prm{overflow-wrap:anywhere}
+.cf select{min-width:0}
+@media(max-width:760px){
+ .mobile-scope-bar{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr) auto;gap:6px;align-items:center;padding:5px 8px;border-bottom:var(--hairline)}
+ .mobile-scope-bar select{font:500 11px var(--f-mono);width:100%;min-width:0;height:32px;padding:0 4px;color:var(--ink);background:var(--paper-3);border:var(--frame);border-radius:0;text-overflow:ellipsis}
+ .mobile-scope-bar .ib{width:32px;height:32px;border:var(--frame);background:var(--paper-3)}
+ .mb-actions .btn.sm{height:30px}
+ .sin .mb-card,.sin .ss{min-width:0}
+}

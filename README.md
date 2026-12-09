@@ -1,4 +1,4 @@
-# iCloud Mail MCP
+# Terminal Mail
 
 Terminal Mail is a multiuser webmail client for iCloud and Gmail, with a remote MCP server, Microapps ID sign-in and PostgreSQL persistence. The web client includes conversations, offline triage, drafts, scheduled sends, snooze, rules, private image loading, and attributed agent activity. Fork of [roygabriel/mcp-icloud-email](https://github.com/roygabriel/mcp-icloud-email).
 
@@ -8,9 +8,9 @@ Open https://mail.microapps.space and choose **Continue with Microapps ID**. Mic
 
 Open **Settings → Account → Add mailbox**, choose **Gmail** or **iCloud**, and enter the full address and an app-specific password from that provider. Gmail requires Google 2-Step Verification and an account that allows app passwords. Google Workspace may also require the administrator to enable IMAP. The server checks IMAP before saving the connection. Use **Settings → Account** to switch, relink, or unlink a mailbox. Each linked mailbox keeps its own sync state and local drafts.
 
-Add `https://mail.microapps.space/mcp` as a remote MCP server in your client and select OAuth authentication. Sign in with Microapps ID when the authorization page asks, then approve the client access request. Discovery, dynamic client registration, authorization code with PKCE, refresh tokens, and revocation are available. Client support depends on the client's remote MCP and OAuth capabilities; no mailbox password goes into client configuration. Remote MCP connects to the primary iCloud mailbox, established by the first iCloud link. Gmail and additional iCloud mailboxes are available in the web client.
+Add `https://mail.microapps.space/mcp` as a remote MCP server in your client and select OAuth authentication. Sign in with Microapps ID when the authorization page asks, then approve the client access request. Discovery, dynamic client registration, authorization code with PKCE, refresh tokens, and revocation are available. Client support depends on the client's remote MCP and OAuth capabilities; no mailbox password goes into client configuration. Remote MCP can access all of your linked iCloud and Gmail mailboxes.
 
-Each client grant permits reading, sending, and organizing your connected mailbox, including destructive operations. Only approve clients you trust. Unlinking a mailbox removes its stored password and stops synchronization; signing out ends the browser session. Revoke other browsers or individual MCP clients from settings. Optional central access enforcement checks existing sessions, MCP credentials and owner jobs against the stored Microapps ID subject; see [access integration and cutover](docs/access-groups.md).
+Each client grant permits reading, sending, and organizing all of your linked mailboxes, including destructive operations. Only approve clients you trust. Unlinking a mailbox removes its stored password and stops synchronization; signing out ends the browser session. Revoke other browsers or individual MCP clients from settings. Optional central access enforcement checks existing sessions, MCP credentials and owner jobs against the stored Microapps ID subject; see [access integration and cutover](docs/access-groups.md).
 
 ## Run the hosted server
 
@@ -99,13 +99,19 @@ make access-rehearsal
 make identity-provider-check
 ```
 
-The official MCP Go SDK owns protocol negotiation, Streamable HTTP and stdio framing, schema validation, and tool dispatch. Tool discovery does not connect to iCloud. Hosted tool calls share the owner's serialized command connection and mirror with the web client; the standalone stdio command closes its connection after the session.
+The official MCP Go SDK owns protocol negotiation, Streamable HTTP and stdio framing, schema validation, and tool dispatch. Tool discovery opens no mailbox connections. Hosted tool calls share each linked mailbox's command connections and mirror with the web client; the standalone stdio command closes its connection after the session.
 
-Mail stores no login passwords. iCloud credentials use AES-256-GCM authenticated encryption bound to the user. Browser sessions and MCP tokens are opaque, stored hashed, checked for expiration, and scoped to the requesting user. Browser writes require a matching Origin. MCP requests require bearer authentication and reject foreign origins. Public authentication routes have bounded rate limits.
+Mail stores no login passwords. Mailbox credentials use AES-256-GCM authenticated encryption bound to the user. Browser sessions and MCP tokens are opaque, stored hashed, checked for expiration, and scoped to the requesting user. Browser writes require a matching Origin. MCP requests require bearer authentication and reject foreign origins. Public authentication routes have bounded rate limits.
 
 ## Available Tools
 
-The server exposes 14 MCP tools. Each tool includes schema constraints and annotations indicating whether it is read-only, destructive, or idempotent.
+The server exposes 15 MCP tools. Each tool includes schema constraints and annotations indicating whether it is read-only, destructive, or idempotent.
+
+Every tool except `list_mailboxes` accepts an optional `mailbox` address from `list_mailboxes` (case-insensitive). Single-mailbox tools default to the primary iCloud mailbox if linked, or the first connected mailbox. `search_emails`, `count_emails`, and `list_folders` default to all connected mailboxes and also accept `mailbox: "all"` or `mailbox: "*"`.
+
+### list_mailboxes
+
+List the linked mailbox addresses, providers, and primary status. This tool takes no parameters.
 
 ### search_emails
 
@@ -114,7 +120,7 @@ Search and list emails with optional filters. Returns email headers (not full bo
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `query` | string | | Search term for subject/body |
-| `folder` | string | `INBOX` | Mailbox folder to search |
+| `folder` | string | `INBOX` | Folder name, logical role, or `all`/`*` for all folders except trash and junk |
 | `last_days` | integer | `30` | Only show emails from last N days |
 | `limit` | integer | `50` | Max emails to return (max 200) |
 | `offset` | integer | `0` | Skip first N results (for pagination) |
@@ -122,7 +128,7 @@ Search and list emails with optional filters. Returns email headers (not full bo
 | `since` | string | | Start date (ISO 8601) |
 | `before` | string | | End date (ISO 8601) |
 
-Response includes `count` (returned), `total` (matching before offset/limit), and an array of email summaries.
+Response includes `count` (returned), `total` (matching before offset/limit), and email summaries ordered newest first across mailboxes. A mailbox that fails is reported in `errors` while other matches remain available. Pass a result’s `mailbox`, `folder`, and `id` (as `email_id`) to follow-up tools.
 
 ### get_email
 
@@ -218,17 +224,17 @@ Set `flag` to `none` to remove all flags.
 
 ### count_emails
 
-Count emails matching filters without downloading message content.
+Count emails matching filters without downloading message content. Responses spanning multiple mailboxes include the combined count and a `by_mailbox` breakdown.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `folder` | string | `INBOX` | Mailbox folder |
+| `folder` | string | `INBOX` | Folder name, logical role, or `all`/`*` for all folders except trash and junk |
 | `last_days` | integer | | Only count from last N days |
 | `unread_only` | boolean | `false` | Only count unread |
 
 ### list_folders
 
-List all available mailbox folders. Takes no parameters.
+List folder names for the selected mailbox. When listing multiple mailboxes, the response includes primary mailbox folders at the top level and a `mailboxes` array with the results for each mailbox.
 
 ### create_folder
 

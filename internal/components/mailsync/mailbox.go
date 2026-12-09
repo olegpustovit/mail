@@ -3,8 +3,10 @@ package mailsync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/mail"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -44,18 +46,11 @@ func (s *Service) Mailbox(ctx context.Context, owner, actor string) (*Mailbox, e
 	return &Mailbox{s: s, owner: owner, account: m.account, actor: actor}, nil
 }
 func (m *Mailbox) ListFolders(ctx context.Context) ([]string, error) {
-	if err := m.s.WaitReady(ctx, m.owner); err != nil {
-		return nil, err
-	}
-	folders, err := m.s.Folders(ctx, m.owner, m.account)
+	folders, err := m.folders(ctx)
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, len(folders))
-	for i, f := range folders {
-		names[i] = f.Name
-	}
-	return names, nil
+	return folderNames(folders), nil
 }
 func (m *Mailbox) UIDValidity(ctx context.Context, folder string) (uint32, error) {
 	connection, release, err := m.acquire(ctx)
@@ -64,29 +59,114 @@ func (m *Mailbox) UIDValidity(ctx context.Context, folder string) (uint32, error
 	}
 	defer release()
 	if connection.Address != m.account {
-		return 0, errors.New("iCloud account changed")
+		return 0, errors.New("mailbox account changed")
 	}
 	return connection.Mail.UIDValidity(ctx, folder)
 }
-func (m *Mailbox) folder(ctx context.Context, name string) (Folder, error) {
-	if err := m.s.WaitReady(ctx, m.owner); err != nil {
-		return Folder{}, err
-	}
-	folder, err := m.s.folderByName(ctx, m.owner, m.account, name)
-	if errors.Is(err, pg.ErrNoRows) {
-		if err = m.s.Refresh(ctx, m.owner, "imap", "", name); err != nil {
-			return folder, err
+func (m *Mailbox) Address() string { return m.account }
+
+func (m *Mailbox) folders(ctx context.Context) ([]Folder, error) {
+	if strings.HasPrefix(m.actor, "mcp:") {
+		status, err := m.s.Status(ctx, m.owner, m.account)
+		if err != nil {
+			return nil, err
 		}
-		folder, err = m.s.folderByName(ctx, m.owner, m.account, name)
+		if status.Phase != "live" || status.Account != m.account {
+			if folders, err := m.liveFolders(ctx); folders != nil || err != nil {
+				return folders, err
+			}
+		}
 	}
-	return folder, err
+	if err := m.s.WaitReady(ctx, m.owner); err != nil {
+		return nil, err
+	}
+	return m.s.Folders(ctx, m.owner, m.account)
 }
-func (s *Service) folderByName(ctx context.Context, owner, account, name string) (Folder, error) {
-	var d folderDoc
-	if err := s.pool.QueryRow(ctx, `SELECT data FROM mail_folders WHERE owner = $1 AND account = $2 AND name = $3 LIMIT 1`, owner, account, name).Scan(&d); err != nil {
-		return Folder{}, err
+
+// The monitor marks Inbox ready before importing the other folders.
+func (m *Mailbox) liveFolders(ctx context.Context) ([]Folder, error) {
+	connection, release, err := m.acquire(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return *d.folder(), nil
+	defer release()
+	if connection.Address != m.account {
+		return nil, errors.New("mailbox account changed")
+	}
+	lister, ok := connection.Mail.(interface {
+		ListFolderInfo(context.Context) ([]imap.FolderInfo, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	rows, err := lister.ListFolderInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := m.s.Folders(ctx, m.owner, m.account)
+	if err != nil {
+		return nil, err
+	}
+	complete := make(map[string]bool, len(stored))
+	for _, folder := range stored {
+		complete[folder.Name] = folder.Complete
+	}
+	folders := make([]Folder, 0, len(rows))
+	for _, row := range rows {
+		folders = append(folders, Folder{FolderInfo: row, Complete: complete[row.Name]})
+	}
+	return folders, nil
+}
+
+func findFolder(folders []Folder, name string) (Folder, bool) {
+	var matchingName, matchingRole Folder
+	for _, folder := range folders {
+		if folder.Name == name {
+			return folder, true
+		}
+		if matchingName.Name == "" && strings.EqualFold(folder.Name, name) {
+			matchingName = folder
+		}
+		if matchingRole.Name == "" && folder.Role != "" && strings.EqualFold(folder.Role, name) {
+			matchingRole = folder
+		}
+	}
+	if matchingName.Name != "" {
+		return matchingName, true
+	}
+	return matchingRole, matchingRole.Name != ""
+}
+
+func (m *Mailbox) searchFolders(ctx context.Context, name string) ([]Folder, error) {
+	folders, err := m.folders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if name == "*" || strings.EqualFold(name, "all") {
+		return slices.DeleteFunc(folders, func(folder Folder) bool {
+			return strings.EqualFold(folder.Role, "trash") || strings.EqualFold(folder.Role, "junk")
+		}), nil
+	}
+	if folder, ok := findFolder(folders, name); ok {
+		return []Folder{folder}, nil
+	}
+	folders, err = m.liveFolders(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if folders == nil {
+		if err := m.s.Refresh(ctx, m.owner, "imap", "", name); err != nil {
+			return nil, err
+		}
+		folders, err = m.s.Folders(ctx, m.owner, m.account)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if folder, ok := findFolder(folders, name); ok {
+		return []Folder{folder}, nil
+	}
+	return nil, fmt.Errorf("folder %q not found; use list_folders", name)
 }
 
 // filter accumulates SQL conditions; "?" in a condition becomes the next $n argument.
@@ -110,8 +190,8 @@ func (f *filter) where() string {
 }
 
 // page appends ORDER BY/OFFSET/LIMIT and returns the row tail for loadMessages.
-func (f *filter) page(offset, limit int) string {
-	q := "WHERE " + f.where() + " ORDER BY date DESC, key OFFSET " + strconv.Itoa(max(offset, 0))
+func (f *filter) page(offset, limit int, order string) string {
+	q := "WHERE " + f.where() + " ORDER BY " + order + " OFFSET " + strconv.Itoa(max(offset, 0))
 	if limit > 0 {
 		q += " LIMIT " + strconv.Itoa(limit)
 	}
@@ -157,33 +237,26 @@ func mailFilter(folder, query string, filters imap.EmailFilters) *filter {
 	return f
 }
 func (m *Mailbox) SearchEmails(ctx context.Context, folder, query string, filters imap.EmailFilters) ([]imap.Email, int, error) {
-	f, err := m.folder(ctx, folder)
+	folders, err := m.searchFolders(ctx, folder)
 	if err != nil {
 		return nil, 0, err
 	}
-	// During import and for full-body text queries, keep the existing IMAP search contract.
-	if !f.Complete || query != "" {
-		connection, release, err := m.acquire(ctx)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer release()
-		if connection.Address != m.account {
-			return nil, 0, errors.New("iCloud account changed")
-		}
-		mail, total, err := connection.Mail.SearchEmails(ctx, folder, query, filters)
-		for i := range mail {
-			mail[i].Folder = folder
-		}
-		return mail, total, err
+	if len(folders) == 0 {
+		return []imap.Email{}, 0, nil
 	}
-	w := mailFilter(folder, query, filters)
-	w.add("owner = ? AND account = ?", m.owner, m.account)
+	if query != "" || slices.ContainsFunc(folders, func(folder Folder) bool { return !folder.Complete }) {
+		return m.searchLive(ctx, folders, query, filters)
+	}
+	w := m.searchFilter(folders, filters)
 	count, err := m.s.countMessages(ctx, w)
 	if err != nil {
 		return nil, 0, err
 	}
-	stored, err := m.s.loadMessages(ctx, w.page(filters.Offset, filters.Limit), w.args...)
+	order := "date DESC, key"
+	if filters.SortByDate || len(folders) > 1 {
+		order = `date DESC, folder COLLATE "C", uid COLLATE "C", key`
+	}
+	stored, err := m.s.loadMessageRows(ctx, `data - ARRAY['bodyPlain', 'bodyHTML', 'inlineImages']`, w.page(filters.Offset, filters.Limit, order), w.args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -193,28 +266,58 @@ func (m *Mailbox) SearchEmails(ctx context.Context, folder, query string, filter
 	}
 	return mail, count, nil
 }
-func (m *Mailbox) CountEmails(ctx context.Context, folder string, filters imap.EmailFilters) (int, error) {
-	f, err := m.folder(ctx, folder)
+
+func folderNames(folders []Folder) []string {
+	names := make([]string, len(folders))
+	for i, folder := range folders {
+		names[i] = folder.Name
+	}
+	return names
+}
+
+func (m *Mailbox) searchFilter(folders []Folder, filters imap.EmailFilters) *filter {
+	w := mailFilter("", "", filters)
+	w.add("owner = ? AND account = ? AND folder = ANY(?)", m.owner, m.account, folderNames(folders))
+	return w
+}
+
+func (m *Mailbox) searchLive(ctx context.Context, folders []Folder, query string, filters imap.EmailFilters) ([]imap.Email, int, error) {
+	connection, release, err := m.acquire(ctx)
 	if err != nil {
+		return nil, 0, err
+	}
+	defer release()
+	if connection.Address != m.account {
+		return nil, 0, errors.New("mailbox account changed")
+	}
+	return imap.SearchFolderPage(ctx, folderNames(folders), query, filters, connection.Mail.SearchEmails)
+}
+
+func (m *Mailbox) CountEmails(ctx context.Context, folder string, filters imap.EmailFilters) (int, error) {
+	folders, err := m.searchFolders(ctx, folder)
+	if err != nil || len(folders) == 0 {
 		return 0, err
 	}
-	if filters.LastDays == 0 && filters.Since == nil && filters.Before == nil {
-		if filters.UnreadOnly {
-			return int(f.Unread), nil
-		}
-		return int(f.Total), nil
-	}
-	if !f.Complete {
+	if slices.ContainsFunc(folders, func(folder Folder) bool { return !folder.Complete }) {
 		connection, release, err := m.acquire(ctx)
 		if err != nil {
 			return 0, err
 		}
 		defer release()
-		return connection.Mail.CountEmails(ctx, folder, filters)
+		if connection.Address != m.account {
+			return 0, errors.New("mailbox account changed")
+		}
+		total := 0
+		for _, folder := range folders {
+			count, err := connection.Mail.CountEmails(ctx, folder.Name, filters)
+			if err != nil {
+				return 0, err
+			}
+			total += count
+		}
+		return total, nil
 	}
-	w := mailFilter(folder, "", filters)
-	w.add("owner = ? AND account = ?", m.owner, m.account)
-	return m.s.countMessages(ctx, w)
+	return m.s.countMessages(ctx, m.searchFilter(folders, filters))
 }
 
 // CachedEmail reads only the requested immutable mailbox generation; cache misses still need live validation.
@@ -245,7 +348,7 @@ func (m *Mailbox) GetEmail(ctx context.Context, folder, id string) (*imap.Email,
 	}
 	defer release()
 	if connection.Address != m.account {
-		return nil, errors.New("iCloud account changed")
+		return nil, errors.New("mailbox account changed")
 	}
 	email, err := connection.Mail.GetEmail(ctx, folder, id)
 	if err != nil {
@@ -270,7 +373,7 @@ func (m *Mailbox) GetAttachment(ctx context.Context, folder, id, filename string
 	}
 	defer release()
 	if connection.Address != m.account {
-		return nil, errors.New("iCloud account changed")
+		return nil, errors.New("mailbox account changed")
 	}
 	return connection.Mail.GetAttachment(ctx, folder, id, filename)
 }
@@ -285,7 +388,7 @@ func (m *Mailbox) changeCommand(ctx context.Context, folders []string, allowRena
 		}
 		defer release()
 		if connection.Address != m.account {
-			return errors.New("iCloud account changed")
+			return errors.New("mailbox account changed")
 		}
 		if !allowRename {
 			if err := m.s.checkRenamePending(ctx, m.owner, m.account); err != nil {
@@ -423,7 +526,7 @@ func (s *Service) MirrorSearch(ctx context.Context, owner, account, folder, quer
 	if err != nil {
 		return nil, 0, err
 	}
-	mail, err := s.loadMessages(ctx, f.page(offset, min(max(limit, 1), 2000)), f.args...)
+	mail, err := s.loadMessages(ctx, f.page(offset, min(max(limit, 1), 2000), "date DESC, key"), f.args...)
 	return mail, int64(count), err
 }
 

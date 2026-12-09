@@ -297,7 +297,11 @@ func (s *Service) sendBatch(ctx context.Context, b *pgx.Batch) error {
 
 // loadMessages runs a SELECT of mail_messages rows plus tail (WHERE/ORDER/LIMIT).
 func (s *Service) loadMessages(ctx context.Context, tail string, args ...any) ([]Metadata, error) {
-	rows, err := s.pool.Query(ctx, "SELECT data, body_cached FROM mail_messages "+tail, args...)
+	return s.loadMessageRows(ctx, "data", tail, args...)
+}
+
+func (s *Service) loadMessageRows(ctx context.Context, data, tail string, args ...any) ([]Metadata, error) {
+	rows, err := s.pool.Query(ctx, "SELECT "+data+", body_cached FROM mail_messages "+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -367,6 +371,15 @@ func (s *Service) commitLocked(ctx context.Context, owner, account, actor, txID 
 		}
 	}
 	first := last - int64(len(changes)) + 1
+	var sentFolders map[string]bool
+	if strings.HasPrefix(actor, "mcp:") {
+		sentFolders = map[string]bool{"sent messages": true, "sent": true, "[gmail]/sent mail": true}
+		for _, change := range changes {
+			if change.Folder != nil && change.Folder.Role == "sent" {
+				sentFolders[strings.ToLower(change.Folder.Name)] = true
+			}
+		}
+	}
 	batch := &pgx.Batch{}
 	for i := range changes {
 		change := &changes[i]
@@ -389,7 +402,7 @@ func (s *Service) commitLocked(ctx context.Context, owner, account, actor, txID 
 			if change.Arrival && copy.MoveActor == "" {
 				copy.Actor, change.Actor, change.TransactionID = "imap", "imap", ""
 			}
-			if fresh && strings.HasPrefix(actor, "mcp:") && (strings.EqualFold(copy.Folder, "Sent Messages") || strings.EqualFold(copy.Folder, "Sent")) {
+			if fresh && sentFolders != nil && sentFolders[strings.ToLower(copy.Folder)] {
 				copy.SentBy = actor
 			}
 			if fresh && copy.MoveActor != "" {

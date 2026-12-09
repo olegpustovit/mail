@@ -2,11 +2,13 @@ package imap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	netmail "net/mail"
 	"slices"
@@ -66,6 +68,8 @@ type Email struct {
 	MessageID       string            `json:"messageId,omitempty"`
 	References      []string          `json:"references,omitempty"`
 	Folder          string            `json:"folder,omitempty"`
+	Mailbox         string            `json:"mailbox,omitempty"`
+	Provider        string            `json:"provider,omitempty"`
 	ThreadID        string            `json:"threadId,omitempty"`
 	Flags           []string          `json:"flags,omitempty"`
 	Size            int64             `json:"size,omitempty"`
@@ -74,6 +78,20 @@ type Email struct {
 	Unsubscribe     string            `json:"unsubscribe,omitempty"`
 	UnsubscribePost string            `json:"unsubscribePost,omitempty"`
 	AutoSubmitted   string            `json:"autoSubmitted,omitempty"`
+}
+
+// CompareEmailDate orders search results newest first, with stable location tie-breakers.
+func CompareEmailDate(a, b Email) int {
+	if date := b.Date.Compare(a.Date); date != 0 {
+		return date
+	}
+	if mailbox := cmp.Compare(a.Mailbox, b.Mailbox); mailbox != 0 {
+		return mailbox
+	}
+	if folder := cmp.Compare(a.Folder, b.Folder); folder != 0 {
+		return folder
+	}
+	return cmp.Compare(a.ID, b.ID)
 }
 
 // Attachment represents an email attachment
@@ -126,6 +144,7 @@ type EmailFilters struct {
 	BeforeUID        uint32
 	ExpectedValidity uint32
 	Advanced         bool
+	SortByDate       bool // Page by message date rather than arrival (UID) order.
 	LastDays         int
 	Since            *time.Time
 	Before           *time.Time
@@ -228,13 +247,7 @@ func (c *Client) KeepAlive(ctx context.Context) error {
 	if c.client == nil || c.Closed() {
 		return errors.New("IMAP connection is closed")
 	}
-	finished := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { _ = c.client.Terminate(); close(finished) })
-	defer func() {
-		if !stop() {
-			<-finished
-		}
-	}()
+	defer c.terminateOnCancel(ctx)()
 	return c.client.Noop()
 }
 
@@ -243,6 +256,29 @@ func (c *Client) ListFolders(ctx context.Context) ([]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.listFolders()
+}
+
+// ListFolderInfo returns selectable folders and provider-specific roles from IMAP LIST.
+func (c *Client) ListFolderInfo(ctx context.Context) ([]FolderInfo, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	defer c.terminateOnCancel(ctx)()
+	rows, err := c.listMailboxes()
+	if err != nil {
+		return nil, err
+	}
+	roles := SyncClient{provider: c.provider}
+	folders := make([]FolderInfo, 0, len(rows))
+	for _, row := range rows {
+		if slices.ContainsFunc(row.Attributes, func(attr string) bool { return strings.EqualFold(attr, imap.NoSelectAttr) }) {
+			continue
+		}
+		folders = append(folders, FolderInfo{Name: row.Name, Role: roles.folderRole(row.Name, row.Attributes)})
+	}
+	return folders, nil
 }
 
 func (c *Client) UIDValidity(ctx context.Context, folder string) (uint32, error) {
@@ -375,18 +411,18 @@ func (c *Client) searchEmails(ctx context.Context, folder, query string, filters
 		return []Email{}, 0, nil
 	}
 
-	// Apply offset and limit (UIDs are ascending, most recent = highest)
-	if filters.Offset > 0 && filters.Offset < len(uids) {
-		uids = uids[:len(uids)-filters.Offset]
-	} else if filters.Offset >= len(uids) {
+	if filters.Offset >= total {
 		return []Email{}, total, nil
 	}
-	if filters.Limit > 0 && len(uids) > filters.Limit {
-		uids = uids[len(uids)-filters.Limit:]
-	}
-
-	if progress != nil && filters.Limit > 0 && total > filters.Offset+len(uids) {
-		progress.NextUID = uids[0]
+	if !filters.SortByDate {
+		// SearchPage cursors use arrival order (ascending UIDs).
+		uids = uids[:len(uids)-max(filters.Offset, 0)]
+		if filters.Limit > 0 && len(uids) > filters.Limit {
+			uids = uids[len(uids)-filters.Limit:]
+		}
+		if progress != nil && filters.Limit > 0 && total > filters.Offset+len(uids) {
+			progress.NextUID = uids[0]
+		}
 	}
 
 	// Create sequence set
@@ -415,6 +451,60 @@ func (c *Client) searchEmails(ctx context.Context, folder, query string, filters
 		return nil, 0, fmt.Errorf("failed to fetch messages: %w", err)
 	}
 
+	if filters.SortByDate {
+		slices.SortFunc(emails, CompareEmailDate)
+		start := min(max(filters.Offset, 0), len(emails))
+		end := len(emails)
+		if filters.Limit > 0 {
+			end = start + min(filters.Limit, end-start)
+		}
+		emails = emails[start:end]
+	}
+	return emails, total, nil
+}
+
+func (c *Client) terminateOnCancel(ctx context.Context) func() {
+	finished := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { _ = c.client.Terminate(); close(finished) })
+	return func() {
+		if !stop() {
+			<-finished
+		}
+	}
+}
+
+// SearchFolderPage merges date-ordered folder results when the search spans folders.
+func SearchFolderPage(ctx context.Context, folders []string, query string, filters EmailFilters, search func(context.Context, string, string, EmailFilters) ([]Email, int, error)) ([]Email, int, error) {
+	page := filters
+	if len(folders) > 1 {
+		page.Offset = 0
+		page.SortByDate = true
+		if page.Limit > 0 {
+			page.Limit += min(max(filters.Offset, 0), math.MaxInt-page.Limit)
+		}
+	}
+	emails := []Email{}
+	total := 0
+	for _, folder := range folders {
+		rows, count, err := search(ctx, folder, query, page)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, row := range rows {
+			row.Folder = folder
+			emails = append(emails, row)
+		}
+		total += count
+	}
+	if len(folders) > 1 {
+		slices.SortFunc(emails, CompareEmailDate)
+		start := min(max(filters.Offset, 0), len(emails))
+		end := len(emails)
+		if filters.Limit > 0 {
+			end = start + min(filters.Limit, end-start)
+		}
+		emails = emails[start:end]
+	}
 	return emails, total, nil
 }
 
@@ -487,6 +577,10 @@ func (c *Client) getEmail(folder, emailID string) (*Email, error) {
 func (c *Client) CountEmails(ctx context.Context, folder string, filters EmailFilters) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	defer c.terminateOnCancel(ctx)()
 	return c.countEmails(folder, filters)
 }
 
@@ -868,6 +962,9 @@ func formatAddress(addr *imap.Address) string {
 func (c *Client) GetUsername() string {
 	return c.username
 }
+
+// Provider identifies the authenticated mailbox provider.
+func (c *Client) Provider() string { return string(c.provider) }
 
 // SaveSent appends the exact SMTP message to the account's Sent mailbox.
 func (c *Client) SaveSent(ctx context.Context, raw []byte) error {

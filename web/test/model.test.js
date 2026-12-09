@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { message, matches, visible, role, targetFolder, rebase, conversations,recipients,replyRecipients,snoozeOptions,unsubscribeLinks } from '../src/model.js'
+import { aggregateCounts, mergeConsolidatedRows, targetFolderFor, message, matches, visible, role, targetFolder, rebase, conversations,recipients,replyRecipients,snoozeOptions,unsubscribeLinks } from '../src/model.js'
 import { authView, mailView, emailDocument } from '../src/views.js'
 
 const raw={id:'42',uidValidity:7,from:'Mira Okafor <mira@example.com>',to:['me@icloud.com'],subject:'Launch <script>bad()</script>',snippet:'Review notes',date:'2026-10-28T11:30:00Z',unread:true,flagColor:'green',attachments:[{filename:'notes.pdf',size:1024}]}
@@ -104,4 +104,48 @@ test('sender names decode RFC 2047 words left by older syncs',()=>{
   assert.equal(message({from:'=?utf-8?q?=F0=9F=94=B3_Turing_Post?= <news@example.com>',date:new Date().toISOString()},'INBOX').who,'🔳 Turing Post')
   assert.equal(message({from:'"Nico \\"N\\" M" <n@example.com>',date:new Date().toISOString()},'INBOX').who,'Nico "N" M')
   assert.equal(message({from:'=?bogus?q?x?= <n@example.com>',date:new Date().toISOString()},'INBOX').who,'=?bogus?q?x?=')
+})
+
+const work={address:'me@work.example',id:'linked',provider:'gmail'},personal={address:'me@icloud.com',provider:'icloud'}
+test('message identity is mailbox-scoped while body lookups keep the replica key',()=>{
+  const a=message(raw,'INBOX',work),b=message(raw,'INBOX',personal)
+  assert.equal(a.id,'me@work.example:linked|INBOX|7|42')
+  assert.equal(a.mailbox,work.address)
+  assert.equal(a.mailboxId,work.id)
+  assert.equal(a.provider,work.provider)
+  assert.equal(a.mailboxKey,'me@work.example:linked')
+  assert.equal(a.bodyKey,b.bodyKey)
+  assert.equal(a.bodyKey,'INBOX|7|42')
+  assert.notEqual(a.id,b.id)
+  const tagged=message({...raw,mailbox:a.mailbox,mailboxId:a.mailboxId,provider:a.provider,mailboxKey:a.mailboxKey},'INBOX')
+  assert.deepEqual(tagged,a)
+  assert.equal(message({...raw,mailbox:a.mailbox,provider:a.provider},'INBOX').id,a.bodyKey)
+  assert.equal(matches(a,'MAILBOX:GmAiL account:"ME@WORK.EXAMPLE" subject:launch'),true)
+  assert.equal(matches(b,'account:work'),false)
+  assert.equal(matches(message(raw,'INBOX'),'mailbox:gmail','gmail',true),false)
+})
+
+test('threads, optimistic moves and undo stay inside their mailbox',()=>{
+  const a=message({...raw,key:'same',threadId:'shared'},'INBOX',work),b=message({...raw,key:'same',threadId:'shared'},'INBOX',personal)
+  const reply={...a,key:'reply',folder:'Sent',unread:false}
+  const groups=conversations([a,b],[a,b,reply])
+  assert.equal(groups.length,2)
+  assert.deepEqual(groups.map(group=>group.threadMessages.map(row=>row.mailboxKey)),[[a.mailboxKey,a.mailboxKey],[b.mailboxKey]])
+  const move={id:'same-tx',kind:'mutation',status:'pending',body:{op:'move',folder:'INBOX',validity:7,id:'42'}}
+  const undo={kind:'mutation',status:'pending',mailboxKey:a.mailboxKey,body:{op:'undoMove',folder:'INBOX',originalTransaction:move.id}}
+  assert.deepEqual(rebase([a,b],[{...move,mailboxKey:b.mailboxKey},undo]),[a])
+  const moved=[a,b].map(row=>({...row,folder:'Archive',moveTransaction:move.id}))
+  assert.deepEqual(rebase(moved,[undo]).map(row=>[row.folder,!!row.pendingLocation]),[['INBOX',true],['Archive',false]])
+  const read={...move,mailboxKey:b.mailboxKey,body:{...move.body,op:'read',read:true}}
+  assert.deepEqual(rebase([a,b],[read]).map(row=>row.un),[true,false])
+})
+
+test('consolidated helpers merge dates and role counts without changing source lists',()=>{
+  const a={id:'a',date:'2026-11-01',snoozeUntil:null},b={id:'b',date:a.date,snoozeUntil:'2026-11-01'},c={id:'c',date:'2026-11-02',snoozeUntil:'2026-11-02'},lists=[[b,a],[c]]
+  assert.deepEqual(mergeConsolidatedRows(lists,'INBOX'),[c,a,b])
+  assert.deepEqual(mergeConsolidatedRows(lists,'SNOOZED'),[b,c,a])
+  assert.deepEqual(lists,[[b,a],[c]])
+  assert.deepEqual(aggregateCounts([{INBOX:2,'Sent Messages':1,Custom:5,VIP:3},{inbox:4,sent:2,junk:0}]),{inbox:6,sent:3,vip:3,junk:0})
+  assert.equal(targetFolderFor([{role:'trash',name:'[Gmail]/Trash'}],['Deleted Messages'],'trash'),'[Gmail]/Trash')
+  assert.equal(targetFolderFor([],[],'archive'),'Archive')
 })
