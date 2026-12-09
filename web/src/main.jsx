@@ -2,7 +2,7 @@ import {editableRule} from './rules.js'
 import {wantsNotification} from './notifications.js'
 import {keyBindings,keyStroke,bindingConflict} from './keyboard.js'
 import './style.css'
-import { request, setOwner, downloadAttachment, attachmentBlob, proxyImage } from './api.js'
+import { request, setOwner, getAccount, saveMailbox, removeMailbox, downloadAttachment, attachmentBlob, proxyImage } from './api.js'
 import {winOp,unmax,layout,shouldSnap,clampGeo,loadWins,saveWins,WINS} from './windows.js'
 import { authView, connectView, syncView, mailView, messageRows, paintSelection, paletteItems } from './views.js'
 import {revealRow} from './list-window.js'
@@ -14,17 +14,18 @@ import { openReplica } from './replica/client.js'
 import {safeRichHTML} from './rich-text.js'
 import {morph} from './morph.js'
 import {sizeEmailFrame} from './email-frame.js'
+import {forgetMailboxes,mailboxCacheKey,normalizeAccount,offlineAccount,rememberMailboxes,replicaName,sameMailbox,selectedMailbox,selectMailbox} from './accounts.js'
 
 const root=document.getElementById('root')
 root.addEventListener('load',event=>{if(event.target.matches?.('.email-frame'))sizeEmailFrame(event.target)},true)
 const params=new URLSearchParams(location.search)
-const s={account:null,icloudEmail:'',busy:false,error:'',notice:'',view:'mail',tab:'account',folder:'inbox',folders:[],msgs:[],total:0,counts:{},prefs:{},bodies:{},cur:0,picked:[],filter:'all',search:'',q:'',focus:'list',overlay:null,pal:'',palI:0,pickI:0,pickQuery:'',chord:null,compose:null,draft:null,draftStatus:'',loading:false,sending:false,bodyError:'',pending:0,offline:!navigator.onLine,...loadWins(),desktop:matchMedia('(min-width:761px)').matches,mobilePane:'list',signal:localStorage.getItem('mail.signal')==='true',theme:localStorage.getItem('mail.theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}
+const s={account:null,linkEmail:'',linkProvider:'icloud',linkError:'',busy:false,error:'',notice:'',view:'mail',tab:'account',folder:'inbox',folders:[],msgs:[],total:0,counts:{},prefs:{},bodies:{},cur:0,picked:[],filter:'all',search:'',q:'',focus:'list',overlay:null,pal:'',palI:0,pickI:0,pickQuery:'',chord:null,compose:null,draft:null,draftStatus:'',loading:false,sending:false,bodyError:'',pending:0,offline:!navigator.onLine,...loadWins(),desktop:matchMedia('(min-width:761px)').matches,mobilePane:'list',signal:localStorage.getItem('mail.signal')==='true',theme:localStorage.getItem('mail.theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}
 let replica=null,replicaAccount=''
 let folderGeneration=0, toastTimer, countdownTimer, chordTimer, draftTimer,searchTimer
 let undoStack=[]
 let rulePreviewTimer
 let savingDraft=false, draftRevision=0
-// Every keystroke is already saved locally; each iCloud save is an APPEND plus a delete and a Drafts reconcile.
+// Every keystroke is already saved locally; each server draft save is an APPEND plus a delete and a Drafts reconcile.
 const DRAFT_SAVE_DELAY=30000
 let bodyRequests=new Map(),bodyRevision=0
 const inflightTransactions=new Map()
@@ -42,6 +43,7 @@ root.addEventListener('scroll',event=>{
 const setWin=(w,op)=>{s.wins=winOp(s.wins,w,op);saveWins(s)}
 matchMedia('(min-width:761px)').addEventListener('change',e=>{s.desktop=e.matches;draw()})
 function draw() {
+  if(s.leaving)return
   if(pointerBusy){drawPending=true;return}
   drawPending=false
   const listHeight=root.querySelector('.rows')?.clientHeight;if(listHeight)s.listHeight=listHeight
@@ -93,14 +95,36 @@ function queuedSend(job){
  draw()
 }
 function errorText(err) {
-  return ({identity_required:'Sign in with Microapps ID.',icloud_login_failed_check_app_specific_password:'iCloud rejected the login. Use an app-specific password from account.apple.com.',mailbox_unavailable_check_connection:'Could not open your mailbox. Check your iCloud connection or try again.',mail_operation_failed_try_refreshing:'The mail operation failed. Refresh to check its status before retrying.'})[err.message]||err.message
+  return ({identity_required:'Sign in with Microapps ID.',account_changed_reload_before_retrying:'Your session or mailbox changed. Reload the page before trying again.',icloud_login_failed_check_app_specific_password:'iCloud rejected the login. Use an app-specific password from account.apple.com.',gmail_app_password_must_be_16_characters:'Enter the 16-character Google app password.',mailbox_already_linked:'This address is already linked. Select it in Account settings to replace its app password.',mailbox_already_linked_to_another_provider:'This address is already linked with a different provider.',valid_email_and_app_specific_password_required:'Enter your mailbox address and app password.',mailbox_not_found:'This mailbox has changed. Reload the page and try again.',gmail_login_failed_check_app_password:'Gmail rejected the login. Check your Google app password and try again.',mailbox_unavailable_check_connection:'Could not open your mailbox. Check your connection or try again.',mail_operation_failed_try_refreshing:'The mail operation failed. Refresh to check its status before retrying.'})[err.message]||err.message
 }
 async function start() {
   s.error='';draw()
-  try {s.account=await request('/api/me');setOwner(s.account.email,s.account.icloud_email);s.icloudEmail=s.account.icloud_email||'';if(s.account.connected){await initReplica();localStorage.setItem('mail.lastAccount',JSON.stringify(s.account));await Promise.all([loadFolders(),loadPreferences(),loadOutbox(),loadNotifications(true),loadOperations()])}draw()}
-  catch(err){if(err.status===401){s.account=false;localStorage.removeItem('mail.lastAccount');replica?.close();replica=null}else if(localStorage.getItem('mail.lastAccount')){s.account=JSON.parse(localStorage.getItem('mail.lastAccount'));setOwner(s.account.email,s.account.icloud_email);s.offline=true;await initReplica();s.folders=await replica.call('get',{store:'settings',key:'folders'})||[];await loadFolder(s.folder)}else s.error=errorText(err);draw()}
+  const selection=selectedMailbox(sessionStorage),wanted=params.get('account')||selection?.address
+  let account,offline=false
+  try{account=normalizeAccount(await getAccount(wanted))}
+  catch(err){
+    if(!err.status||err.status>=500){account=offlineAccount(localStorage,selection,wanted);offline=!!account}
+    if(!account){
+      if(err.status===401){s.account=false;forgetMailboxes(localStorage,sessionStorage,selection?.email)}
+      else s.error=errorText(err)
+      draw();return
+    }
+  }
+  s.account=account;s.offline=offline||!navigator.onLine
+  setOwner(account.email,account.mailbox?.address,account.mailbox?.id)
+  selectMailbox(sessionStorage,account.email,account.mailbox?.address||'',account.mailbox?.id)
+  if(!offline)rememberMailboxes(localStorage,account.email,account.mailboxes)
+  try{
+    if(account.connected){
+      await initReplica()
+      if(offline)await loadFolders()
+      else await Promise.all([loadFolders(),loadPreferences(),loadOutbox(),loadNotifications(true),loadOperations()])
+    }
+  }catch(err){s.error=errorText(err)}
+  draw()
 }
 async function onReplicaEvent(event){
+  if(s.leaving)return
   if(event.type==='folder-remapped'){
     const renamed=name=>typeof name==='string'&&(name===event.from||event.delimiter&&name.startsWith(event.from+event.delimiter))?event.to+name.slice(event.from.length):name
     s.folder=renamed(s.folder)
@@ -112,7 +136,7 @@ async function onReplicaEvent(event){
   if(event.type==='search-ready'&&s.search===event.search){await loadFolder(s.folder,false,true);return}
   if(event.type==='bodies-cleared'){bodyRevision++;bodyRequests.clear();s.bodies={};draw();loadBody();return}
   if(event.type==='mail-arrival'){
-    if(s.notifyEnabled&&wantsNotification(s.prefs,s.account.icloud_email,event.message)&&globalThis.Notification?.permission==='granted'){const registration=await navigator.serviceWorker?.getRegistration();registration?.active?.postMessage({type:'mail-arrival',notification:{title:event.message.from,body:event.message.subject,tag:event.message.key,data:{folder:event.message.folder,id:event.message.id,validity:event.message.uidValidity,owner:s.account.email,account:s.account.icloud_email}}})}return
+    if(s.notifyEnabled&&wantsNotification(s.prefs,s.account.mailbox.address,event.message)&&globalThis.Notification?.permission==='granted'){const registration=await navigator.serviceWorker?.getRegistration();registration?.active?.postMessage({type:'mail-arrival',notification:{title:event.message.from,body:event.message.subject,tag:event.message.key,data:{folder:event.message.folder,id:event.message.id,validity:event.message.uidValidity,owner:s.account.email,account:s.account.mailbox.address,mailboxId:s.account.mailbox.id}}})}return
   }
   if(event.type==='mirror'){
     s.sync=event.status;s.syncID=event.syncId;s.folderInfo=event.folders;s.folders=event.folders.map(folder=>folder.name)
@@ -134,9 +158,8 @@ async function onReplicaEvent(event){
 }
 async function initReplica(){
  readerFonts().then(fonts=>{s.readerFonts=fonts;draw()}).catch(()=>{})
- const binding=s.account.email+':'+s.account.icloud_email
- if(replicaAccount&&replicaAccount!==binding){bodyRevision++;folderGeneration++;bodyRequests.clear();clearTimeout(draftTimer);s.draft=null;s.compose=null;s.overlay=null;s.outbox=[];s.search='';s.q='';s.bodies={};s.msgs=[];s.folders=[];s.folderInfo=[];s.picked=[];undoStack=[];s.enteredInbox=false}
- replicaAccount=binding;replica?.close();const client=openReplica(s.account,event=>{if(replica===client)onReplicaEvent(event).catch(err=>{if(replica===client)say(errorText(err),true)})});replica=client
+ const binding=replicaName(s.account.email,s.account.mailbox.address,s.account.mailbox.id)
+ replicaAccount=binding;replica?.close();const client=openReplica(s.account,event=>{if(replica===client&&!s.leaving)onReplicaEvent(event).catch(err=>{if(replica===client)say(errorText(err),true)})});replica=client
  try{
    const cached=await startupWindow(s.account,s.folder)
    if(cached&&client===replica&&!s.msgs.length){s.msgs=rebase(cached.snapshot.msgs,cached.transactions);s.total=cached.snapshot.total;s.folderInfo=cached.folders;s.folders=cached.folders.map(folder=>folder.name);s.prefs=cached.prefs||s.prefs;s.theme=s.prefs.theme==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):s.prefs.theme||s.theme;s.signal=!!s.prefs.signal;s.sync=cached.sync;s.enteredInbox=true;s.counts={};for(const folder of cached.folders)s.counts[folder.role||folder.name]=folder.unread;draw()}
@@ -192,7 +215,7 @@ async function loadNotifications(renew=false){
  s.pushSupported='PushManager' in window&&'serviceWorker' in navigator&&'Notification' in window
  try{
   const data=await request('/api/mail/push');if(s.account!==account)return;s.push=data
-  const current=JSON.parse(localStorage.getItem('mail.pushDevice')||'null');s.pushID=current?.owner===account.email&&current?.account===account.icloud_email?current.id:null
+  const current=JSON.parse(localStorage.getItem('mail.pushDevice')||'null');s.pushID=current?.owner===account.email&&sameMailbox(account.mailbox,{address:current.account,id:current.mailboxId})?current.id:null
   s.notifyEnabled=!!data.devices.find(device=>device.id===s.pushID)
   if(renew&&s.pushID&&s.pushSupported&&Notification.permission==='granted'){const registration=await navigator.serviceWorker.ready,subscription=await registration.pushManager.getSubscription();if(subscription&&s.account===account){const device=await registerPush(subscription);s.push.devices=[...data.devices.filter(candidate=>candidate.id!==device.id),device]}}
   draw()
@@ -200,7 +223,7 @@ async function loadNotifications(renew=false){
 }
 async function registerPush(subscription){
  const device=await request('/api/mail/push',{method:'POST',body:JSON.stringify({subscription:subscription.toJSON(),name:pushDeviceName(),zone:Intl.DateTimeFormat().resolvedOptions().timeZone})})
- s.pushID=device.id;s.notifyEnabled=true;localStorage.setItem('mail.pushDevice',JSON.stringify({id:device.id,owner:s.account.email,account:s.account.icloud_email}));return device
+ s.pushID=device.id;s.notifyEnabled=true;localStorage.setItem('mail.pushDevice',JSON.stringify({id:device.id,owner:s.account.email,account:s.account.mailbox.address,mailboxId:s.account.mailbox.id}));return device
 }
 async function enablePush(){
  if(!s.pushSupported||!s.push?.publicKey)return
@@ -265,10 +288,57 @@ async function markOpenedRead(){
  const m=current(s)
  if((s.desktop||s.mobilePane==='reader')&&!s.picked.length&&m?.un&&m.f!=='drafts')await mutate('read',{read:true})
 }
+function openLink(mode){
+  const mailbox=s.account.mailbox
+  s.linkMode=mode;s.linkProvider=mode==='relink'?mailbox.provider:'icloud'
+  s.linkEmail=mode==='relink'?mailbox.address:'';s.linkError='';s.view='link'
+}
+function reloadMailbox(mailbox){
+  selectMailbox(sessionStorage,s.account.email,mailbox?.address||'',mailbox?.id)
+  s.leaving=true
+  clearTimeout(draftTimer)
+  location.replace(location.pathname)
+}
+async function switchMailbox(address){
+  const target=s.account.mailboxes.find(mailbox=>mailbox.address===address)
+  if(!target||sameMailbox(target,s.account.mailbox))return
+  if(s.sending||s.attaching){say('Wait for the current draft action before switching mailboxes.');return}
+  if(s.draft)await replica.call('put',{store:'drafts',key:'current',value:s.draft})
+  reloadMailbox(target)
+}
 async function linkAccount(form) {
-  const data=new FormData(form);s.icloudEmail=data.get('icloud-email').trim();s.busy=true;s.error='';draw()
-  try{await request('/api/account',{method:'PUT',body:JSON.stringify({email:s.icloudEmail,password:data.get('icloud-password')})});s.account=await request('/api/me');setOwner(s.account.email,s.account.icloud_email);s.view='mail';await initReplica();localStorage.setItem('mail.lastAccount',JSON.stringify(s.account));await Promise.all([loadFolders(),loadPreferences(),loadOutbox(),loadNotifications(true),loadOperations()])}
-  catch(err){s.error=errorText(err)}finally{s.busy=false;draw()}
+  if(s.busy||s.leaving)return
+  const data=new FormData(form),email=data.get('mailbox-email').trim(),provider=s.linkProvider
+  s.linkEmail=email
+  if(s.linkMode==='add'&&s.account.mailboxes.some(mailbox=>mailbox.address.toLowerCase()===email.toLowerCase())){
+    s.linkError='This address is already linked. Select it in Account settings to replace its app password.';draw();return
+  }
+  const password=data.get('mailbox-password')
+  form.elements.namedItem('mailbox-password').value=''
+  s.busy=true;s.linkError='';draw()
+  try{
+    const address=await saveMailbox({email,password,provider},s.linkMode==='relink')
+    reloadMailbox(s.linkMode==='relink'?s.account.mailbox:{address})
+  }catch(err){s.linkError=errorText(err)}finally{s.busy=false;draw()}
+}
+async function unlinkMailbox(){
+  const {email,mailbox,mailboxes}=s.account
+  if(s.busy||!confirm('Unlink '+mailbox.address+' and clear its local drafts and cache? Mail stays with your provider.'))return
+  s.busy=true;draw()
+  try{await removeMailbox()}
+  catch(err){s.busy=false;say(errorText(err),true);return}
+  const remaining=mailboxes.filter(item=>!sameMailbox(item,mailbox))
+  rememberMailboxes(localStorage,email,remaining)
+  clearTimeout(draftTimer)
+  try{await replica?.call('clear')}catch(err){console.error('Could not clear the unlinked mailbox cache',err)}
+  reloadMailbox(remaining[0])
+}
+async function logout(){
+  if(s.busy||(s.pending||s.draft)&&!confirm('Sign out and clear local drafts and pending changes from this device? Server drafts stay in your mailbox.'))return
+  await request('/auth/logout',{method:'POST'})
+  forgetMailboxes(localStorage,sessionStorage,s.account.email)
+  navigator.clearAppBadge?.()?.catch(()=>{})
+  try{await replica?.call('clear')}finally{s.leaving=true;location.replace('/')}
 }
 async function mutate(op,extra={},inverse) {
   const selected=s.picked.length?s.msgs.filter(m=>s.picked.includes(m.id)):[current(s)].filter(Boolean)
@@ -289,17 +359,17 @@ async function mutate(op,extra={},inverse) {
 }
 function newDraft(kind) {
   if(kind&&(current(s)?.pendingLocation||current(s)?.actionMessages?.some(raw=>raw.pendingLocation))){say('Wait for the pending move before replying to this conversation.');return}
-  if(s.draft&&!window.confirm('Replace the open draft? Save it to iCloud first to keep a copy.'))return
+  if(s.draft&&!window.confirm('Replace the open draft? Save it to your mailbox first to keep a copy.'))return
   const conversation=current(s),selected=conversation?.threadMessages?.find(raw=>raw.key===s.threadMessage),m=selected?message(selected,selected.folder):conversation,body=m&&s.bodies[m.id]
-  s.draft={to:'',cc:'',bcc:'',subject:'',body:'',ccVisible:false,from:s.account.icloud_email,attachments:[]}
-  if(kind&&m){const envelope=replyRecipients(body||m,[s.account.icloud_email,...(s.prefs.identities||[]).map(identity=>identity.address)],kind==='reply-all');s.draft.subject=(kind==='forward'?'Fwd: ':'Re: ')+m.subj.replace(/^(re|fwd):\s*/i,'');s.draft.to=kind==='forward'?'':envelope.to.join(', ');s.draft.replyId=kind==='forward'?undefined:m.uid;s.draft.replyFolder=m.folder;s.draft.replyValidity=m.uidValidity;s.draft.replyAll=kind==='reply-all';if(kind==='reply-all'){s.draft.cc=envelope.cc.join(', ');s.draft.ccVisible=true}if(kind==='forward')s.draft.body=`\n\n---------- Forwarded message ----------\nFrom: ${m.from}\nSubject: ${m.subj}\n\n${body?.bodyPlain||m.snip}`}
+  s.draft={to:'',cc:'',bcc:'',subject:'',body:'',ccVisible:false,from:s.account.mailbox.address,attachments:[]}
+  if(kind&&m){const envelope=replyRecipients(body||m,[s.account.mailbox.address,...(s.prefs.identities||[]).map(identity=>identity.address)],kind==='reply-all');s.draft.subject=(kind==='forward'?'Fwd: ':'Re: ')+m.subj.replace(/^(re|fwd):\s*/i,'');s.draft.to=kind==='forward'?'':envelope.to.join(', ');s.draft.replyId=kind==='forward'?undefined:m.uid;s.draft.replyFolder=m.folder;s.draft.replyValidity=m.uidValidity;s.draft.replyAll=kind==='reply-all';if(kind==='reply-all'){s.draft.cc=envelope.cc.join(', ');s.draft.ccVisible=true}if(kind==='forward')s.draft.body=`\n\n---------- Forwarded message ----------\nFrom: ${m.from}\nSubject: ${m.subj}\n\n${body?.bodyPlain||m.snip}`}
   const delivered=(body?.to||m?.to||[]).map(raw=>raw.match(/<([^>]+)>/)?.[1]||raw)
-  const identity=s.prefs.identities?.find(identity=>delivered.includes(identity.address))||s.prefs.identities?.find(identity=>identity.address===s.account.icloud_email)
+  const identity=s.prefs.identities?.find(identity=>delivered.includes(identity.address))||s.prefs.identities?.find(identity=>identity.address===s.account.mailbox.address)
   if(identity){s.draft.from=identity.address;s.draft.signature=identity.signature||'';if(identity.signature)s.draft.body+='\n\n'+identity.signature}
   s.compose=kind&&kind!=='forward'?'inline':'float';s.overlay=null;s.draftStatus='UNSAVED';replica?.call('put',{store:'drafts',key:'current',value:s.draft});draw();document.getElementById('draft-'+(kind?'body':'to'))?.focus()
 }
 const addresses=recipients
-const composePayload=()=>({to:addresses(s.draft.to),cc:addresses(s.draft.cc),bcc:addresses(s.draft.bcc),subject:s.draft.subject,body:s.draft.html?safeRichHTML(s.draft.body):s.draft.body,from:s.draft.from||s.account.icloud_email,html:!!s.draft.html,attachments:s.draft.attachments||[],replyId:s.draft.replyId,replyFolder:s.draft.replyFolder,replyValidity:s.draft.replyValidity||0,replyAll:s.draft.replyAll||false,draftId:s.draft.serverId||s.draft.draftId||undefined,draftFolder:s.draft.draftFolder||targetFolder(s,'drafts'),draftValidity:s.draft.draftValidity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity||0})
+const composePayload=()=>({to:addresses(s.draft.to),cc:addresses(s.draft.cc),bcc:addresses(s.draft.bcc),subject:s.draft.subject,body:s.draft.html?safeRichHTML(s.draft.body):s.draft.body,from:s.draft.from||s.account.mailbox.address,html:!!s.draft.html,attachments:s.draft.attachments||[],replyId:s.draft.replyId,replyFolder:s.draft.replyFolder,replyValidity:s.draft.replyValidity||0,replyAll:s.draft.replyAll||false,draftId:s.draft.serverId||s.draft.draftId||undefined,draftFolder:s.draft.draftFolder||targetFolder(s,'drafts'),draftValidity:s.draft.draftValidity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity||0})
 const base64File=file=>new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(file)})
 async function attachFiles(files){
   if(!s.draft)return
@@ -315,12 +385,12 @@ async function draftChanged(){
 }
 async function editDraft(){
   const m=current(s);if(!m)return
-  if(s.draft&&!window.confirm('Replace the open draft? Save it to iCloud first to keep a copy.'))return
+  if(s.draft&&!window.confirm('Replace the open draft? Save it to your mailbox first to keep a copy.'))return
   try{
     const body=await replica.call('body',{key:m.id,folder:m.folder,id:m.uid,validity:m.uidValidity}),files=[]
     for(const file of body.attachments||[]){const blob=await attachmentBlob('/api/mail/attachment?'+new URLSearchParams({folder:m.folder,id:m.uid,validity:m.uidValidity,filename:file.filename}));files.push({filename:file.filename,mimeType:file.mimeType||blob.type||'application/octet-stream',content:await base64File(blob)})}
-    s.draft={to:(body.to||[]).join(', '),cc:(body.cc||[]).join(', '),bcc:(body.bcc||[]).join(', '),subject:body.subject,body:body.bodyHTML||body.bodyPlain||'',html:!!body.bodyHTML,attachments:files,from:s.account.icloud_email,serverId:m.uid,draftFolder:m.folder,draftValidity:m.uidValidity,ccVisible:!!body.cc?.length||!!body.bcc?.length}
-    await replica.call('put',{store:'drafts',key:'current',value:s.draft});s.compose='float';s.draftStatus='SAVED // ICLOUD/DRAFTS';draw()
+    s.draft={to:(body.to||[]).join(', '),cc:(body.cc||[]).join(', '),bcc:(body.bcc||[]).join(', '),subject:body.subject,body:body.bodyHTML||body.bodyPlain||'',html:!!body.bodyHTML,attachments:files,from:s.account.mailbox.address,serverId:m.uid,draftFolder:m.folder,draftValidity:m.uidValidity,ccVisible:!!body.cc?.length||!!body.bcc?.length}
+    await replica.call('put',{store:'drafts',key:'current',value:s.draft});s.compose='float';s.draftStatus='SAVED // DRAFTS';draw()
   }catch(err){say('Draft could not be opened: '+errorText(err),true)}
 }
 async function saveDraft(){
@@ -329,15 +399,15 @@ async function saveDraft(){
   await replica?.call('put',{store:'drafts',key:'current',value:draft})
   if(!navigator.onLine){savingDraft=false;s.draftStatus='SAVED LOCALLY // OFFLINE';draw();return}
   clearTimeout(draftTimer);s.draftStatus='SAVING…';draw()
-  try{const result=await request('/api/mail/draft',{method:'POST',body:JSON.stringify(composePayload())});if(s.draft===draft){s.draft.serverId=result.id;s.draft.draftFolder=result.folder||targetFolder(s,'drafts');s.draft.draftValidity=result.validity||s.draft.draftValidity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity;await replica?.call('put',{store:'drafts',key:'current',value:s.draft});s.draftStatus=result.warning?'SAVED // PREVIOUS COPY REMAINS':revision===draftRevision?'SAVED // ICLOUD/DRAFTS':'UNSAVED';draw()}else if(draft.sentDuringSave&&result.id){await replica.call('queue',{path:'/api/mail/mutate',body:{op:'delete',folder:result.folder||targetFolder(s,'drafts'),id:result.id,validity:result.validity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity||0,permanent:true},kind:'mutation'});wakeReplay()}}
+  try{const result=await request('/api/mail/draft',{method:'POST',body:JSON.stringify(composePayload())});if(s.draft===draft){s.draft.serverId=result.id;s.draft.draftFolder=result.folder||targetFolder(s,'drafts');s.draft.draftValidity=result.validity||s.draft.draftValidity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity;await replica?.call('put',{store:'drafts',key:'current',value:s.draft});s.draftStatus=result.warning?'SAVED // PREVIOUS COPY REMAINS':revision===draftRevision?'SAVED // DRAFTS':'UNSAVED';draw()}else if(draft.sentDuringSave&&result.id){await replica.call('queue',{path:'/api/mail/mutate',body:{op:'delete',folder:result.folder||targetFolder(s,'drafts'),id:result.id,validity:result.validity||s.folderInfo?.find(f=>f.role==='drafts')?.uidValidity||0,permanent:true},kind:'mutation'});wakeReplay()}}
   catch(err){s.draftStatus='SAVE FAILED';say(errorText(err),true)}finally{savingDraft=false;if(s.draft===draft&&revision!==draftRevision)draftTimer=setTimeout(saveDraft,DRAFT_SAVE_DELAY)}
 }
 async function sendDraft(){
  if(s.draft?.deliveryUncertain&&!confirm('The original delivery is unconfirmed. Check Sent first. Send another copy?'))return
   if(!s.draft||s.sending)return
   if(s.attaching){say('Wait for attachments to finish loading.');return}
-  if(s.sync?.phase==='auth_failed'){say('Relink iCloud before sending. Your draft remains saved locally.',true);return}
-  // A slow iCloud save must not block sending; saveDraft removes the copy it lands after the send.
+  if(s.sync?.phase==='auth_failed'){say('Relink this mailbox before sending. Your draft remains saved locally.',true);return}
+  // A slow draft save must not block sending; saveDraft removes the copy it lands after the send.
   if(savingDraft)s.draft.sentDuringSave=true
   clearTimeout(draftTimer);s.sending=true;draw()
   try{const payload={...composePayload(),...(s.sendAt?{sendAt:s.sendAt}:{}),transactionId:s.draft.transactionId||(s.draft.transactionId=crypto.randomUUID())};await replica.call('queue',{path:'/api/mail/outbox',body:payload,kind:'send'});wakeReplay();s.compose=null;s.draft=null;s.sendAt=null;await replica.call('remove',{store:'drafts',key:'current'});say(s.offline?'SEND QUEUED LOCALLY // REPLAYS ON RECONNECT':'MESSAGE QUEUED')}
@@ -352,6 +422,8 @@ async function rebindKey(key){
  try{await request('/api/mail/preferences',{method:'PATCH',body:JSON.stringify(patch)})}catch(err){Object.assign(s.prefs,old);say('Shortcut could not be saved. '+errorText(err),true)}
 }
 async function act(action){
+  if(s.leaving||s.busy)return
+  if(action.startsWith('switch-mailbox:')){await switchMailbox(action.slice(15));return}
   if(!action.startsWith('edit-key:'))s.keyEdit=null
   if(action.startsWith('restore-send:')){if(s.draft&&!confirm('Replace the current local draft with this unconfirmed message?'))return;try{const draft=await request('/api/mail/outbox/'+encodeURIComponent(action.slice(13))+'/restore',{method:'POST',body:'{}'});await restoreDraft({...draft,deliveryUncertain:true});s.compose='float';s.overlay=null;await loadOutbox();say('DRAFT RESTORED // CHECK SENT BEFORE SENDING',true)}catch(err){say(errorText(err),true)}return}
   if(action.startsWith('dismiss-operation:')){await replica.call('discard-rejected',{id:action.slice(18)});await loadOperations();return}
@@ -363,7 +435,7 @@ async function act(action){
   if(action.startsWith('retry-rule:')){try{await request('/api/mail/rules/jobs/'+encodeURIComponent(action.slice(11))+'/retry',{method:'POST',body:'{}'});await loadRules()}catch(err){say(errorText(err),true)}return}
   if(action.startsWith('disable-push:')){await disablePush(action.slice(13));return}
   if(action.startsWith('suggest-identity:')){s.identityIndex=-1;s.identityForm={address:action.slice(17),name:'',signature:''};draw();return}
-  if(action.startsWith('edit-identity:')){const index=Number(action.slice(14));s.identityIndex=index>=0?index:-1;s.identityForm=index>=0?{...s.prefs.identities[index]}:{address:index===-2?s.account.icloud_email:'',name:'',signature:''};draw();return}
+  if(action.startsWith('edit-identity:')){const index=Number(action.slice(14));s.identityIndex=index>=0?index:-1;s.identityForm=index>=0?{...s.prefs.identities[index]}:{address:index===-2?s.account.mailbox.address:'',name:'',signature:''};draw();return}
   if(action.startsWith('remove-identity:')){if(!window.confirm('Remove this sender identity?'))return;await savePreference('identities',s.prefs.identities.filter((_,index)=>index!==Number(action.slice(16))));return}
   if(action.startsWith('revoke-client:')){if(!window.confirm('Revoke this MCP client’s access?'))return;try{await request('/api/clients/'+encodeURIComponent(action.slice(14)),{method:'DELETE'});await loadSettings('agents');say('CLIENT ACCESS REVOKED')}catch(err){say(errorText(err),true)}return}
   if(action.startsWith('undo-activity:')){try{await request('/api/mail/activity/'+action.slice(14)+'/undo',{method:'POST',body:'{}'});await loadSettings('agents');say('AGENT CHANGE UNDONE')}catch(err){say(errorText(err),true)}return}
@@ -443,7 +515,9 @@ async function act(action){
     case'close-identity':s.identityForm=null;break
     case'revoke-sessions':try{await request('/api/sessions',{method:'DELETE'});await loadSettings('account');say('OTHER BROWSERS SIGNED OUT')}catch(err){say(errorText(err),true)}return
     case'mail':s.view='mail';s.mobilePane='list';break
-    case'relink':s.view='link';s.error='';break
+    case'relink':openLink('relink');break
+    case'add-mailbox':openLink('add');break
+    case'cancel-link':s.view='settings';s.tab='account';s.linkError='';loadSettings(s.tab);break
     case'theme':await savePreference('theme',s.theme==='light'?'dark':'light');return
     case'signal':await savePreference('signal',!s.signal);return
     case'copy-mcp':try{await navigator.clipboard.writeText('https://mail.microapps.space/mcp');say('MCP URL COPIED')}catch{say('Copy this URL: https://mail.microapps.space/mcp',true)}return
@@ -460,8 +534,8 @@ async function act(action){
     case'toggle-tracking':await savePreference('stripTracking',!s.prefs.stripTracking);return
     case'manage-senders':s.allowedSendersText=(s.prefs.allowedSenders||[]).join('\n');s.overlay='allowed-senders';break
     case'unsubscribe':s.unsubscribe={header:m.unsubscribe,from:m.who};s.overlay='unsubscribe';break
-    case'unlink':if(!window.confirm('Unlink iCloud? Your mail on iCloud stays untouched.'))return;try{await request('/api/account',{method:'DELETE'});s.msgs=[];bodyRevision++;bodyRequests.clear();s.bodies={};await replica?.call('clear');replica?.close();replica=null;localStorage.removeItem('mail.lastAccount');s.account.connected=false;s.account.icloud_email='';draw()}catch(err){say(errorText(err),true)}return
-    case'logout':if((s.pending||s.draft)&&!window.confirm('Sign out and clear local drafts and pending changes from this device? Saved iCloud drafts stay in your mailbox.'))return;try{await request('/auth/logout',{method:'POST'});navigator.clearAppBadge?.()?.catch(()=>{});bodyRevision++;bodyRequests.clear();s.bodies={};await replica?.call('clear');replica?.close();localStorage.removeItem('mail.lastAccount');location.assign('/')}catch(err){say(errorText(err),true)}return
+    case'unlink':await unlinkMailbox();return
+    case'logout':await logout();return
   }
   draw()
 }
@@ -470,7 +544,7 @@ root.addEventListener('submit',async e=>{
   if(e.target.id==='rule-form'){await saveRule();return}
   if(e.target.id==='quiet-hours-form'){const patch={quietStart:s.quietStart,quietEnd:s.quietEnd};try{await request('/api/mail/preferences',{method:'PATCH',body:JSON.stringify(patch)});Object.assign(s.prefs,patch);s.overlay=null;draw()}catch(err){say(errorText(err),true)}return}
   if(e.target.id==='allowed-senders-form'){const senders=new FormData(e.target).get('senders').split(/[\n,;]/).map(value=>value.trim().toLowerCase()).filter(Boolean);if(await savePreference('allowedSenders',[...new Set(senders)])){s.overlay=null;draw()}return}
-  if(e.target.id==='link-form')await linkAccount(e.target)
+  if(e.target.id==='link-form'){await linkAccount(e.target);return}
   if(e.target.id==='compose-form')await sendDraft()
   if(e.target.id==='schedule-form'){const time=new Date(new FormData(e.target).get('send-at'));if(!Number.isFinite(+time)||time<=new Date()){say('Choose a future send time.',true);return}s.sendAt=time.toISOString();s.overlay=null;await sendDraft()}
   if(e.target.id==='snooze-form'){const time=new Date(new FormData(e.target).get('snooze-at'));if(!Number.isFinite(+time)||time<=new Date()){say('Choose a future snooze time.',true);return}await mutate('snooze',{until:time.toISOString()})}
@@ -493,6 +567,7 @@ root.addEventListener('submit',async e=>{
 })
 root.addEventListener('input',e=>{
   const el=e.target
+  if(el.id==='mailbox-email')s.linkEmail=el.value
   if(el.id==='sq'){searchMail(el.value)}
   if(el.id==='pq'){s.pal=el.value;s.palI=0;draw()}
   if(el.id==='pick-query'){s.pickQuery=el.value;s.pickI=0;draw()}
@@ -508,6 +583,7 @@ root.addEventListener('input',e=>{
 })
 root.addEventListener('paste',e=>{if(e.target.closest('[contenteditable]')){e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain'))}})
 root.addEventListener('change',e=>{
+  if(e.target.id==='mailbox-provider'){s.linkProvider=e.target.value;s.linkError='';e.target.form.elements.namedItem('mailbox-password').value='';draw();return}
   if(e.target.id==='rule-apply'){s.ruleApply=e.target.checked;draw();return}
   if(e.target.matches('select[data-rule-field]')&&s.ruleEditor){const el=e.target,entry=s.ruleEditor[el.dataset.ruleGroup][Number(el.dataset.ruleIndex)];entry[el.dataset.ruleField]=el.value;if(el.dataset.ruleField==='action')entry.target=el.value==='flag'?'red':'';queueRulePreview();draw();return}
   if(e.target.id==='allowed-senders'){s.allowedSendersText=e.target.value;return}
@@ -610,6 +686,7 @@ async function previewPDFPage(number){
 async function choose(value){const overlay=s.overlay;s.overlay=null;if(overlay==='flag')await mutate('flag',{color:value},m=>({color:m.fl||''}));else await mutate('move',{target:value})}
 async function chooseSnooze(key){const option=snoozeOptions().find(option=>option.key===key);if(!option)return;if(key==='custom'){s.overlay='snooze-date';draw();return}await mutate('snooze',{until:option.date?.toISOString()||null})}
 window.addEventListener('keydown',e=>{
+ if(s.leaving||!s.account?.connected||s.view==='link')return
  if(s.menu){const items=[...root.querySelectorAll('.ctx button')],i=items.indexOf(document.activeElement);if(e.key==='Escape'||e.key==='Tab'){e.preventDefault();s.menu=null;draw()}else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();items[(i+(e.key==='ArrowDown'?1:items.length-1))%items.length]?.focus()}return}
  if(e.key==='ContextMenu'||e.shiftKey&&e.key==='F10'){const el=document.activeElement?.closest?.('[data-f],[data-attachment],.row')||root.querySelector(`.row[data-i="${s.cur}"]`),menu=el&&menuFor(el);if(menu){e.preventDefault();const r=el.getBoundingClientRect();openMenu(menu,r.left+12,r.bottom)}return}
  if(e.key==='Tab'){
@@ -713,18 +790,26 @@ document.addEventListener('dragend',endDrag)
 window.addEventListener('offline',()=>{s.offline=true;draw()})
 window.addEventListener('online',()=>{s.offline=false;replica?.call('retry');if(s.account?.connected){loadFolder(s.folder,false,true);if(s.search)replica?.call('remote-search',{search:s.search});if(s.draft)saveDraft()}})
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&s.account?.connected)replica?.call('retry')})
+window.addEventListener('storage',event=>{
+ if(!s.account?.connected||s.busy||s.leaving||event.key!==mailboxCacheKey(s.account.email)||!event.newValue)return
+ const mailboxes=JSON.parse(event.newValue)
+ if(!mailboxes.some(mailbox=>sameMailbox(mailbox,s.account.mailbox)))reloadMailbox(mailboxes[0])
+ else {s.account.mailboxes=mailboxes;draw()}
+})
 window.addEventListener('pagehide',()=>replica?.close())
 window.addEventListener('resize',()=>{cancelAnimationFrame(listFrame);listFrame=requestAnimationFrame(draw)})
 window.addEventListener('pageshow',event=>{if(event.persisted&&s.account?.connected)initReplica().then(loadFolders).catch(err=>say(errorText(err),true))})
 window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();s.installEvent=event;draw()})
 if('serviceWorker' in navigator){
- navigator.serviceWorker.addEventListener('message',event=>{if(s.account?.connected)onReplicaEvent(event.data)})
+ navigator.serviceWorker.addEventListener('message',({data})=>{
+  if(data?.identity&&data.identity.owner===s.account?.email&&sameMailbox(s.account.mailbox,{address:data.identity.account,id:data.identity.mailboxId}))onReplicaEvent(data.event).catch(err=>say(errorText(err),true))
+ })
  if(import.meta.env.PROD)navigator.serviceWorker.register('/sw.js',{type:'module'}).catch(err=>console.error('Offline shell registration failed',err))
 }
 start().then(async()=>{
  if(s.account?.connected&&params.has('notice')){try{
   const registration=await navigator.serviceWorker.ready,intent=await new Promise((resolve,reject)=>{const channel=new MessageChannel(),timer=setTimeout(()=>{channel.port1.close();reject(new Error('This notification expired.'))},5000);channel.port1.onmessage=({data})=>{clearTimeout(timer);channel.port1.close();resolve(data)};registration.active.postMessage({type:'notification-intent',id:params.get('notice')},[channel.port2])})
-  if(!intent||intent.account!==s.account.icloud_email||intent.owner!==s.account.email)throw new Error('This notification no longer matches your mailbox.')
+  if(!intent||intent.owner!==s.account.email||!sameMailbox(s.account.mailbox,{address:intent.account,id:intent.mailboxId}))throw new Error('This notification no longer matches your mailbox.')
   const raw=await replica.call('find-message',intent);if(!raw)throw new Error('This message has moved or is no longer available.')
   await loadFolder(raw.folder);if(!s.msgs.some(m=>m.uid===raw.id&&m.uidValidity===raw.uidValidity))s.msgs.unshift(message(raw,raw.folder));s.cur=visible(s).findIndex(m=>m.uid===raw.id&&m.uidValidity===raw.uidValidity);s.mobilePane='reader';s.focus='reader';draw();await loadBody();if(['reply','read','archive'].includes(intent.action))await act(intent.action)
  }catch(err){say(errorText(err),true)}finally{history.replaceState(null,'',location.pathname)}}

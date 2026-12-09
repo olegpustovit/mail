@@ -16,7 +16,7 @@ test('snoozed mail groups and sorts by return time with Someday last',()=>{
  assert.deepEqual(visible({msgs:[someday,late,early],folder:'snoozed',filter:'all',prefs:{}}),[early,late,someday])
 })
 test('phone navigation selects one current destination',()=>{
- const base={account:{email:'me@example.com',icloud_email:'me@icloud.com'},msgs:[],folder:'inbox',folders:[],cur:-1,picked:[],prefs:{},counts:{},bodies:{},view:'mail',side:true,total:0,mobilePane:'list'}
+ const base={account:{email:'me@example.com',mailbox:{address:'me@icloud.com',provider:'icloud'}},msgs:[],folder:'inbox',folders:[],cur:-1,picked:[],prefs:{},counts:{},bodies:{},view:'mail',side:true,total:0,mobilePane:'list'}
  for(const [state,action]of [[{},'go:inbox'],[{folder:'snoozed'},'go:snoozed'],[{search:'from:mira'},'search'],[{view:'settings',tab:'appearance'},'settings']]){
   const nav=mailView({...base,...state}).match(/<nav class="tabbar"[\s\S]*?<\/nav>/)[0]
   assert.equal((nav.match(/aria-current="page"/g)||[]).length,1)
@@ -38,7 +38,7 @@ test('operator search combines quoted terms, dates, attachment and sender filter
 })
 test('untrusted message and account content cannot escape the UI',()=>{
   const m=message({...raw,from:'<img src=x onerror=bad()> <evil@example.com>',date:raw.date},'INBOX')
-  const s={account:{email:'me@example.com',icloud_email:'me@icloud.com'},folder:'inbox',folders:['INBOX'],msgs:[m],cur:0,picked:[],filter:'all',prefs:{},counts:{},bodies:{},view:'mail',tab:'account',side:true,focus:'list',mobilePane:'list',total:1,pending:0,theme:'light'}
+  const s={account:{email:'me@example.com',mailbox:{address:'me@icloud.com',provider:'icloud'}},folder:'inbox',folders:['INBOX'],msgs:[m],cur:0,picked:[],filter:'all',prefs:{},counts:{},bodies:{},view:'mail',tab:'account',side:true,focus:'list',mobilePane:'list',total:1,pending:0,theme:'light'}
   const html=mailView(s)
   assert.equal(html.includes('<script>bad()'),false);assert.equal(html.includes('<img src=x'),false)
   assert.match(html,/&lt;script&gt;/)

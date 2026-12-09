@@ -28,6 +28,7 @@ var version = "dev"
 
 type principalKey struct{}
 type actorKey struct{}
+type mailboxScopeKey struct{}
 
 func main() {
 	if err := run(); err != nil {
@@ -58,7 +59,10 @@ func run() error {
 	if err = service.EnableAccess(identity); err != nil {
 		return err
 	}
-	syncService, err := mailsync.New(ctx, cfg.PostgresURI, cfg.EncryptionKey, service.Credentials, service.WatchAccess)
+	syncService, err := mailsync.NewWithMailboxes(ctx, cfg.PostgresURI, cfg.EncryptionKey, service.MailboxCredentials,
+		func(ctx context.Context, scope string) (context.Context, context.CancelFunc, error) {
+			return service.WatchAccess(ctx, auth.MailboxOwner(scope))
+		})
 	if err != nil {
 		return err
 	}
@@ -72,7 +76,7 @@ func run() error {
 		return fmt.Errorf("load connected mail owners: %w", err)
 	}
 	for _, owner := range owners {
-		if !auth.Allowed(owner) {
+		if !auth.Allowed(auth.MailboxOwner(owner)) {
 			continue
 		}
 		if _, err := syncService.Start(ctx, owner); err != nil {
@@ -182,8 +186,10 @@ func newHandler(service *auth.Service, state *mailsync.Service, identity *auth.I
 		}
 	}
 	if state != nil {
-		authHandler.ValidateAccount = state.ValidateAccount
-		state.ConfigurePush(service.ActiveSession, service.Config.BaseURL)
+		authHandler.ValidateMailbox = state.ValidateMailbox
+		state.ConfigurePush(func(ctx context.Context, scope, hash string) (bool, error) {
+			return service.ActiveSession(ctx, auth.MailboxOwner(scope), hash)
+		}, service.Config.BaseURL)
 	}
 	authHandler.InvalidateAccount = func(ctx context.Context, owner string, disconnect bool) error {
 		if state != nil {
@@ -199,11 +205,12 @@ func newHandler(service *auth.Service, state *mailsync.Service, identity *auth.I
 		}
 		if state != nil {
 			actor, _ := ctx.Value(actorKey{}).(string)
-			mailbox, err := state.Mailbox(ctx, email, actor)
+			scope := requestMailboxScope(ctx)
+			mailbox, err := state.Mailbox(ctx, scope, actor)
 			if err != nil {
 				return mailmcp.Dependencies{}, err
 			}
-			address, err := state.Account(ctx, email)
+			address, err := state.Account(ctx, scope)
 			if err != nil {
 				return mailmcp.Dependencies{}, err
 			}
@@ -212,7 +219,11 @@ func newHandler(service *auth.Service, state *mailsync.Service, identity *auth.I
 		return mailmcp.Dependencies{}, errors.New("mail sync is unavailable")
 	}
 	server := mailmcp.New(resolve, version)
-	webAPI := protect(authHandler.Session, service.Config.BaseURL, mailhttp.New(resolve, service.Config.BaseURL, state, func(ctx context.Context) string { owner, _ := ctx.Value(principalKey{}).(string); return owner }, authHandler.Session), service.WatchAccess)
+	var browserMail http.Handler = mailhttp.New(resolve, service.Config.BaseURL, state, requestMailboxScope, authHandler.Session)
+	if state != nil {
+		browserMail = bindBrowserMailbox(service, browserMail)
+	}
+	webAPI := protect(authHandler.Session, service.Config.BaseURL, browserMail, service.WatchAccess)
 	mux.Handle("/api/mail/", webAPI)
 	mux.Handle("/api/sync/", webAPI)
 	// The reverse proxy preserves the public Host; protect enforces that exact host and origin.

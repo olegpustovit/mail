@@ -20,11 +20,11 @@ import (
 	message "github.com/emersion/go-message/mail"
 	"github.com/google/uuid"
 	"github.com/olegpustovit/mail/internal/mailmessage"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 )
 
 const (
-	imapServer     = "imap.mail.me.com"
-	imapPort       = 993
+	imapPort       = "993"
 	timeout        = 30 * time.Second
 	maxMessageSize = 20 << 20
 )
@@ -37,11 +37,12 @@ func parseUID(id string) (uint32, error) {
 	return uint32(uid), nil
 }
 
-// Client wraps the IMAP client with iCloud-specific functionality
+// Client handles authenticated IMAP commands for a hosted mailbox.
 type Client struct {
 	mu       sync.Mutex
 	client   *client.Client
 	username string
+	provider mailprovider.Provider
 }
 
 // Email represents a complete email message
@@ -141,14 +142,28 @@ func NewClient(email, password string) (*Client, error) {
 // NewClientContext bounds connection setup and closes the wire immediately when
 // an owner operation is cancelled, including greeting, login and initial select.
 func NewClientContext(ctx context.Context, email, password string) (*Client, error) {
-	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: &tls.Config{ServerName: imapServer, MinVersion: tls.VersionTLS12}}
-	wire, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", imapServer, imapPort))
+	return NewClientForProvider(ctx, mailprovider.ICloud, email, password)
+}
+
+// NewClientForProvider opens an IMAP command connection using the selected provider's app password.
+func NewClientForProvider(ctx context.Context, provider mailprovider.Provider, email, password string) (*Client, error) {
+	wire, err := dialProviderIMAP(ctx, provider)
 	if err != nil {
 		return nil, fmt.Errorf("connect IMAP: %w", err)
 	}
-	return newClientConnection(ctx, wire, email, password)
+	return newClientConnection(ctx, wire, provider, email, password)
 }
-func newClientConnection(ctx context.Context, wire net.Conn, email, password string) (*Client, error) {
+
+func dialProviderIMAP(ctx context.Context, provider mailprovider.Provider) (net.Conn, error) {
+	host := provider.IMAPHost()
+	if host == "" {
+		return nil, fmt.Errorf("unsupported mail provider %q", provider)
+	}
+	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: timeout}, Config: &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}}
+	return dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, imapPort))
+}
+
+func newClientConnection(ctx context.Context, wire net.Conn, provider mailprovider.Provider, email, password string) (*Client, error) {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { _ = wire.Close(); close(done) })
 	defer func() {
@@ -172,7 +187,7 @@ func newClientConnection(ctx context.Context, wire net.Conn, email, password str
 		_ = c.Terminate()
 		return nil, errors.New("IMAP authentication/setup failed")
 	}
-	return &Client{client: c, username: email}, nil
+	return &Client{client: c, username: email, provider: provider}, nil
 }
 
 // Abort interrupts a borrowed command without waiting on the command mutex.
@@ -245,23 +260,26 @@ func (c *Client) UIDValidity(ctx context.Context, folder string) (uint32, error)
 
 // listFolders is the internal implementation (caller must hold c.mu)
 func (c *Client) listFolders() ([]string, error) {
-	mailboxes := make(chan *imap.MailboxInfo, 10)
-	done := make(chan error, 1)
-
-	go func() {
-		done <- c.client.List("", "*", mailboxes)
-	}()
-
-	folders := []string{}
-	for m := range mailboxes {
-		folders = append(folders, m.Name)
-	}
-
-	if err := <-done; err != nil {
+	mailboxes, err := c.listMailboxes()
+	if err != nil {
 		return nil, fmt.Errorf("failed to list folders: %w", err)
 	}
-
+	folders := make([]string, 0, len(mailboxes))
+	for _, mailbox := range mailboxes {
+		folders = append(folders, mailbox.Name)
+	}
 	return folders, nil
+}
+
+func (c *Client) listMailboxes() ([]*imap.MailboxInfo, error) {
+	mailboxes := make(chan *imap.MailboxInfo, 10)
+	done := make(chan error, 1)
+	go func() { done <- c.client.List("", "*", mailboxes) }()
+	var folders []*imap.MailboxInfo
+	for mailbox := range mailboxes {
+		folders = append(folders, mailbox)
+	}
+	return folders, <-done
 }
 
 // SearchEmails searches for emails in a folder with filters
@@ -607,6 +625,13 @@ func (c *Client) DeleteEmail(ctx context.Context, folder, emailID string, perman
 			return fmt.Errorf("failed to expunge: %w", err)
 		}
 	} else {
+		if c.provider == mailprovider.Gmail {
+			trash, err := c.gmailSpecialUseFolder(imap.TrashAttr)
+			if err != nil {
+				return err
+			}
+			return c.moveEmail(folder, trash, emailID)
+		}
 		// Move to Trash folder (use internal moveEmail to avoid deadlock)
 		trashFolder := "Deleted Messages"
 		if err := c.moveEmail(folder, trashFolder, emailID); err != nil {
@@ -851,14 +876,8 @@ func (c *Client) SaveSent(ctx context.Context, raw []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	mailboxes := make(chan *imap.MailboxInfo, 10)
-	done := make(chan error, 1)
-	go func() { done <- c.client.List("", "*", mailboxes) }()
-	var folders []*imap.MailboxInfo
-	for mailbox := range mailboxes {
-		folders = append(folders, mailbox)
-	}
-	if err := <-done; err != nil {
+	folders, err := c.listMailboxes()
+	if err != nil {
 		return fmt.Errorf("list Sent mailbox: %w", err)
 	}
 	folder, err := sentFolder(folders)
@@ -900,6 +919,39 @@ func sentFolder(folders []*imap.MailboxInfo) (string, error) {
 	return "", fmt.Errorf("sent mailbox not found")
 }
 
+// Gmail returns special-use attributes in ordinary LIST responses, including for localized labels.
+func (c *Client) gmailSpecialUseFolder(attr string) (string, error) {
+	folders, err := c.listMailboxes()
+	if err != nil {
+		return "", fmt.Errorf("list Gmail mailboxes: %w", err)
+	}
+	for _, folder := range folders {
+		hasAttribute := func(want string) bool {
+			return slices.ContainsFunc(folder.Attributes, func(value string) bool { return strings.EqualFold(value, want) })
+		}
+		if hasAttribute(attr) && !hasAttribute(imap.NoSelectAttr) {
+			return folder.Name, nil
+		}
+	}
+	return "", fmt.Errorf("Gmail mailbox with attribute %s not found", attr)
+}
+
+func (c *Client) draftFolder() (string, error) {
+	if c.provider == mailprovider.Gmail {
+		return c.gmailSpecialUseFolder(imap.DraftsAttr)
+	}
+	folders, err := c.listFolders()
+	if err != nil {
+		return "", fmt.Errorf("failed to list folders: %w", err)
+	}
+	for _, name := range []string{"Drafts", "INBOX.Drafts", "[Gmail]/Drafts"} {
+		if slices.Contains(folders, name) {
+			return name, nil
+		}
+	}
+	return "Drafts", nil
+}
+
 // SaveDraft saves an email as a draft in the Drafts folder
 func (c *Client) SaveDraft(ctx context.Context, from string, to []string, subject, body string, opts DraftOptions) (string, error) {
 	if err := validateDraftHeaders(from, to, subject, opts); err != nil {
@@ -917,30 +969,9 @@ func (c *Client) SaveDraft(ctx context.Context, from string, to []string, subjec
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Try common draft folder names
-	draftFolders := []string{"Drafts", "INBOX.Drafts", "[Gmail]/Drafts"}
-	var draftFolder string
-
-	// Find which draft folder exists
-	folders, err := c.listFolders()
+	draftFolder, err := c.draftFolder()
 	if err != nil {
-		return "", fmt.Errorf("failed to list folders: %w", err)
-	}
-
-	for _, df := range draftFolders {
-		for _, f := range folders {
-			if f == df {
-				draftFolder = df
-				break
-			}
-		}
-		if draftFolder != "" {
-			break
-		}
-	}
-
-	if draftFolder == "" {
-		draftFolder = "Drafts" // fallback default
+		return "", err
 	}
 	if opts.ReplaceID != "" && opts.ReplaceValidity != 0 {
 		box, err := c.client.Select(draftFolder, false)
@@ -1019,6 +1050,9 @@ func (c *Client) SaveDraft(ctx context.Context, from string, to []string, subjec
 
 	// Generate Message-ID
 	messageID := fmt.Sprintf("<%s.%s@mcp-icloud-email>", uuid.New().String(), c.username)
+	if c.provider == mailprovider.Gmail {
+		messageID = fmt.Sprintf("<%s@%s>", uuid.NewString(), c.provider.IMAPHost())
+	}
 	h.Set("Message-ID", messageID)
 
 	raw, err := mailmessage.Encode(h, body, opts.HTML, opts.Attachments)

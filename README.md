@@ -1,14 +1,16 @@
 # iCloud Mail MCP
 
-Terminal Mail is a multiuser iCloud web client and MCP server, with Microapps ID sign-in and PostgreSQL persistence. The web client includes conversations, offline triage, drafts, scheduled sends, snooze, rules, private image loading, and attributed agent activity. Fork of [roygabriel/mcp-icloud-email](https://github.com/roygabriel/mcp-icloud-email).
+Terminal Mail is a multiuser webmail client for iCloud and Gmail, with a remote MCP server, Microapps ID sign-in and PostgreSQL persistence. The web client includes conversations, offline triage, drafts, scheduled sends, snooze, rules, private image loading, and attributed agent activity. Fork of [roygabriel/mcp-icloud-email](https://github.com/roygabriel/mcp-icloud-email).
 
 ## Hosted use
 
-Open https://mail.microapps.space and choose **Continue with Microapps ID**. Microapps ID is the only way to sign in: there are no local passwords, registration, verification emails or password resets. Access is restricted to Microapps ID accounts whose verified email is `*@olegpustovit.com` or `ursus95@gmail.com`. An existing mailbox is linked by that email on first sign-in; later sign-ins match the Microapps ID subject. In settings, connect your iCloud address and an Apple **app-specific password** from https://account.apple.com. The server verifies the iCloud connection before saving it.
+Open https://mail.microapps.space and choose **Continue with Microapps ID**. Microapps ID is the only way to sign in: there are no local passwords, registration, verification emails or password resets. Access is restricted to Microapps ID accounts whose verified email is `*@olegpustovit.com` or `ursus95@gmail.com`. An existing mailbox is linked by that email on first sign-in; later sign-ins match the Microapps ID subject.
 
-Add `https://mail.microapps.space/mcp` as a remote MCP server in your client and select OAuth authentication. Sign in with Microapps ID when the authorization page asks, then approve the client access request. Discovery, dynamic client registration, authorization code with PKCE, refresh tokens, and revocation are available. Client support depends on the client's remote MCP and OAuth capabilities; no iCloud password goes into client configuration.
+Open **Settings → Account → Add mailbox**, choose **Gmail** or **iCloud**, and enter the full address and an app-specific password from that provider. Gmail requires Google 2-Step Verification and an account that allows app passwords. Google Workspace may also require the administrator to enable IMAP. The server checks IMAP before saving the connection. Use **Settings → Account** to switch, relink, or unlink a mailbox. Each linked mailbox keeps its own sync state and local drafts.
 
-Each client grant permits reading, sending, and organizing your connected mailbox, including destructive operations. Only approve clients you trust. Disconnecting iCloud removes stored mailbox credentials; signing out ends the browser session. Revoke other browsers or individual MCP clients from settings. Optional central access enforcement checks existing sessions, MCP credentials and owner jobs against the stored Microapps ID subject; see [access integration and cutover](docs/access-groups.md).
+Add `https://mail.microapps.space/mcp` as a remote MCP server in your client and select OAuth authentication. Sign in with Microapps ID when the authorization page asks, then approve the client access request. Discovery, dynamic client registration, authorization code with PKCE, refresh tokens, and revocation are available. Client support depends on the client's remote MCP and OAuth capabilities; no mailbox password goes into client configuration. Existing MCP grants keep using the original iCloud mailbox. Additional linked mailboxes are available in the web client.
+
+Each client grant permits reading, sending, and organizing your connected mailbox, including destructive operations. Only approve clients you trust. Unlinking a mailbox removes its stored password and stops synchronization; signing out ends the browser session. Revoke other browsers or individual MCP clients from settings. Optional central access enforcement checks existing sessions, MCP credentials and owner jobs against the stored Microapps ID subject; see [access integration and cutover](docs/access-groups.md).
 
 ## Run the hosted server
 
@@ -39,7 +41,7 @@ The server refuses to start without a valid Microapps ID configuration, and perf
 
 The old `users` collection (password hashes) is no longer read; it is not migrated. Linked Microapps ID subjects are stored in `identities` (unique subject and unique email).
 
-Keep the encryption key backed up separately with your database backup. Replacing or losing it makes stored iCloud credentials unreadable. Secrets belong in private service environment files, never in Git.
+Keep the encryption key backed up separately with your database backup. Replacing or losing it makes stored mailbox credentials unreadable. Secrets belong in private service environment files, never in Git.
 
 The production service runs on `oracle-vm` as the Aquifer app `mail`, behind the existing HTTPS reverse proxy. Its environment lives in the Aquifer vault (`ssh oracle-vm aq secret ls mail`). `scripts/deploy.sh` builds locally and runs `ssh oracle-vm aq deploy mail <binary>`.
 

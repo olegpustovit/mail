@@ -16,6 +16,7 @@ import (
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 	"github.com/jackc/pgx/v5"
+	"github.com/olegpustovit/mail/internal/components/auth"
 	"github.com/olegpustovit/mail/internal/pg"
 	"github.com/olegpustovit/mail/internal/publichttp"
 )
@@ -329,7 +330,11 @@ func (s *Service) pushDevice(ctx context.Context, d PushDevice, valid func(conte
 						unread += folder.Unread
 					}
 				}
-				payload, _ := json.Marshal(map[string]any{"title": cutText(current.From, 120), "body": cutText(current.Subject, 300), "tag": change.Key, "unread": unread, "data": map[string]any{"folder": current.Folder, "id": current.ID, "validity": current.UIDValidity, "account": d.Account, "owner": d.Owner}})
+				data := map[string]any{"folder": current.Folder, "id": current.ID, "validity": current.UIDValidity, "account": d.Account, "owner": auth.MailboxOwner(d.Owner)}
+				if mailboxID := auth.MailboxID(d.Owner); mailboxID != "" {
+					data["mailboxId"] = mailboxID
+				}
+				payload, _ := json.Marshal(map[string]any{"title": cutText(current.From, 120), "body": cutText(current.Subject, 300), "tag": change.Key, "unread": unread, "data": data})
 				response, sendErr := webpush.SendNotificationWithContext(ctx, payload, &sub, &webpush.Options{HTTPClient: client, Subscriber: subject, VAPIDPublicKey: keys.Public, VAPIDPrivateKey: string(private), TTL: 300, Topic: change.Key[:32], Urgency: webpush.UrgencyNormal})
 				code := 0
 				if response != nil {
@@ -376,7 +381,7 @@ func (s *Service) runPush() {
 			}
 			for _, device := range devices {
 				if err = s.pushDevice(s.ctx, device, valid, subject, client); err != nil {
-					_, _ = s.pool.Exec(s.ctx, "UPDATE mail_push_devices SET next_attempt = $3, error = 'Push unavailable; retrying.' WHERE id = $1 AND session = $2", device.ID, device.Session, time.Now().Add(time.Minute))
+					_, _ = s.pool.Exec(s.ctx, "UPDATE mail_push_devices SET next_attempt = $4, error = 'Push unavailable; retrying.' WHERE id = $1 AND owner = $2 AND session = $3", device.ID, device.Owner, device.Session, time.Now().Add(time.Minute))
 				}
 			}
 		}

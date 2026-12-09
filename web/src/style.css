@@ -395,3 +395,6 @@ html,body,#root{width:100%;height:100%;min-width:320px}body{overflow:hidden}a{te
 /* Desktop-app selection: chrome is not text; message content, fields and settings values stay selectable. */
 .app{-webkit-user-select:none;user-select:none}
 .app :is(input,textarea,select,[contenteditable="true"],.body,.subj,.tm.e .w,.tm.e .a,.prm,.kv .v,.outbox-job,[role="alert"]){-webkit-user-select:text;user-select:text}
+
+#mailbox-provider{display:block;width:100%;margin-top:5px;padding:8px 10px;border:var(--frame);background:var(--paper);color:var(--ink);font:13px var(--f-mono)}
+.mailbox-address{overflow-wrap:anywhere}

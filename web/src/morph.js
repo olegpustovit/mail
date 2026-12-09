@@ -20,7 +20,7 @@ function patch(live,node){
   for(const {name} of [...live.attributes])if(!node.hasAttribute(name)&&!(name==='style'&&live.matches('.email-frame')))live.removeAttribute(name)
   for(const {name,value} of node.attributes)if(live.getAttribute(name)!==value)live.setAttribute(name,value)
   const editing=live===document.activeElement
-  if(live.nodeName==='INPUT'){if(!editing){live.checked=node.hasAttribute('checked');if(live.type!=='file')live.value=node.getAttribute('value')??''};return}
+  if(live.nodeName==='INPUT'){if(!editing){live.checked=node.hasAttribute('checked');if(live.type!=='file'&&live.type!=='password')live.value=node.getAttribute('value')??''};return}
   if(live.nodeName==='TEXTAREA'){if(!editing)live.value=node.textContent;return}
   if(editing&&live.isContentEditable)return
   if(live.nodeName==='SELECT'){const value=live.value;patchChildren(live,node);if(editing)live.value=value;else live.value=node.querySelector('[selected]')?.value??live.options[0]?.value??'';return}

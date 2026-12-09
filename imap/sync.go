@@ -22,6 +22,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
 	gomail "github.com/emersion/go-message/mail"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 	"golang.org/x/net/html"
 )
 
@@ -29,6 +30,7 @@ import (
 // The command connection remains available to browser and MCP mutations.
 type SyncClient struct {
 	wire       *imapclient.Client
+	provider   mailprovider.Provider
 	stopCancel func() bool
 	selected   string
 	selectData *imapv2.SelectData
@@ -98,7 +100,7 @@ func syncCommand[T any](c *SyncClient, name string, timeout time.Duration, run f
 const syncCommandTimeout = 20 * time.Second
 const syncFetchTimeout = 60 * time.Second
 
-var ErrSyncAuthentication = errors.New("iCloud app-specific password was rejected")
+var ErrSyncAuthentication = errors.New("IMAP app password was rejected")
 
 type FolderInfo struct {
 	Name          string   `json:"name"`
@@ -160,25 +162,39 @@ func syncOptionsWithEvents(notify func(), events chan<- SyncEvent, selected *ato
 	}}
 }
 func NewSyncClient(ctx context.Context, address, password string, notify func()) (*SyncClient, error) {
-	events := make(chan SyncEvent, 64)
-	selected := &atomic.Value{}
-	selected.Store("")
-	wire, err := imapclient.DialTLS(net.JoinHostPort(imapServer, strconv.Itoa(imapPort)), syncOptionsWithEvents(notify, events, selected))
+	return NewSyncClientForProvider(ctx, mailprovider.ICloud, address, password, notify)
+}
+
+// NewSyncClientForProvider opens the selected provider's read-only IMAP monitor connection.
+func NewSyncClientForProvider(ctx context.Context, provider mailprovider.Provider, address, password string, notify func()) (*SyncClient, error) {
+	conn, err := dialProviderIMAP(ctx, provider)
 	if err != nil {
 		return nil, fmt.Errorf("connect IMAP sync: %w", err)
 	}
-	c := &SyncClient{wire: wire, events: events, selectedTo: selected}
+	return newSyncClientConnection(ctx, conn, provider, address, password, notify)
+}
+
+func newSyncClientConnection(ctx context.Context, conn net.Conn, provider mailprovider.Provider, address, password string, notify func()) (*SyncClient, error) {
+	events := make(chan SyncEvent, 64)
+	selected := &atomic.Value{}
+	selected.Store("")
+	wire := imapclient.New(conn, syncOptionsWithEvents(notify, events, selected))
+	c := &SyncClient{wire: wire, provider: provider, events: events, selectedTo: selected}
 	c.stopCancel = context.AfterFunc(ctx, func() { _ = wire.Close() })
-	if _, err = syncCommand(c, "LOGIN", syncCommandTimeout, func() (struct{}, error) { return struct{}{}, wire.Login(address, password).Wait() }); err != nil {
+	if _, err := syncCommand(c, "LOGIN", syncCommandTimeout, func() (struct{}, error) { return struct{}{}, wire.Login(address, password).Wait() }); err != nil {
 		_ = c.Close()
 		return nil, fmt.Errorf("%w: %v", ErrSyncAuthentication, err)
 	}
 	if wire.Caps().Has(imapv2.CapEnable) && wire.Caps().Has(imapv2.CapQResync) {
-		if _, err = syncCommand(c, "ENABLE QRESYNC", syncCommandTimeout, func() (*imapclient.EnableData, error) { return wire.Enable(imapv2.CapQResync).Wait() }); err != nil {
+		if _, err := syncCommand(c, "ENABLE QRESYNC", syncCommandTimeout, func() (*imapclient.EnableData, error) { return wire.Enable(imapv2.CapQResync).Wait() }); err != nil {
 			_ = c.Close()
 			return nil, err
 		}
 		c.qresync = true
+	}
+	if err := ctx.Err(); err != nil {
+		_ = c.Close()
+		return nil, err
 	}
 	return c, nil
 }
@@ -278,7 +294,7 @@ func (c *SyncClient) FolderStatuses() ([]FolderInfo, error) {
 			attrs[i] = string(attr)
 		}
 		data := row.Status
-		folder := FolderInfo{Name: row.Mailbox, Role: folderRole(row.Mailbox, attrs), Delimiter: string(row.Delim), UIDValidity: data.UIDValidity, UIDNext: uint32(data.UIDNext), HighestModSeq: data.HighestModSeq, Attributes: attrs}
+		folder := FolderInfo{Name: row.Mailbox, Role: c.folderRole(row.Mailbox, attrs), Delimiter: string(row.Delim), UIDValidity: data.UIDValidity, UIDNext: uint32(data.UIDNext), HighestModSeq: data.HighestModSeq, Attributes: attrs}
 		if data.NumMessages != nil {
 			folder.Total = *data.NumMessages
 		}
@@ -299,6 +315,7 @@ func (c *SyncClient) FolderStatuses() ([]FolderInfo, error) {
 	return folders, nil
 }
 func (c *SyncClient) Folders() ([]FolderInfo, error) {
+	// Gmail supplies special-use attributes in ordinary LIST responses even without SPECIAL-USE in CAPABILITY.
 	options := &imapv2.ListOptions{ReturnSpecialUse: c.wire.Caps().Has(imapv2.CapSpecialUse)}
 	rows, err := syncCommand(c, "LIST", syncCommandTimeout, func() ([]*imapv2.ListData, error) { return c.wire.List("", "*", options).Collect() })
 	if err != nil {
@@ -317,7 +334,7 @@ func (c *SyncClient) Folders() ([]FolderInfo, error) {
 		if skip {
 			continue
 		}
-		folders = append(folders, FolderInfo{Name: row.Mailbox, Role: folderRole(row.Mailbox, attrs), Delimiter: string(row.Delim), Attributes: attrs})
+		folders = append(folders, FolderInfo{Name: row.Mailbox, Role: c.folderRole(row.Mailbox, attrs), Delimiter: string(row.Delim), Attributes: attrs})
 	}
 	slices.SortStableFunc(folders, func(a, b FolderInfo) int {
 		if a.Role == "inbox" {
@@ -330,14 +347,24 @@ func (c *SyncClient) Folders() ([]FolderInfo, error) {
 	})
 	return folders, nil
 }
-func folderRole(name string, attrs []string) string {
+func (c *SyncClient) folderRole(name string, attrs []string) string {
 	roles := map[string]string{`\inbox`: "inbox", `\drafts`: "drafts", `\sent`: "sent", `\archive`: "archive", `\junk`: "junk", `\trash`: "trash", `\snoozed`: "snoozed"}
 	for _, attr := range attrs {
 		if role := roles[strings.ToLower(attr)]; role != "" {
 			return role
 		}
 	}
-	return map[string]string{"inbox": "inbox", "drafts": "drafts", "sent": "sent", "sent messages": "sent", "archive": "archive", "junk": "junk", "spam": "junk", "deleted messages": "trash", "trash": "trash", "snoozed": "snoozed"}[strings.ToLower(name)]
+	name = strings.ToLower(name)
+	if c.provider == mailprovider.Gmail {
+		// Gmail's localized system labels use LIST attributes. Archive and Snoozed can be app-managed labels.
+		switch name {
+		case "inbox", "archive", "snoozed":
+			return name
+		default:
+			return ""
+		}
+	}
+	return map[string]string{"inbox": "inbox", "drafts": "drafts", "sent": "sent", "sent messages": "sent", "archive": "archive", "junk": "junk", "spam": "junk", "deleted messages": "trash", "trash": "trash", "snoozed": "snoozed"}[name]
 }
 func (c *SyncClient) Status(name string) (FolderInfo, error) {
 	data, err := syncCommand(c, "STATUS", syncCommandTimeout, func() (*imapv2.StatusData, error) {
@@ -346,7 +373,7 @@ func (c *SyncClient) Status(name string) (FolderInfo, error) {
 	if err != nil {
 		return FolderInfo{}, err
 	}
-	f := FolderInfo{Name: name, Role: folderRole(name, nil), UIDValidity: data.UIDValidity, UIDNext: uint32(data.UIDNext), HighestModSeq: data.HighestModSeq}
+	f := FolderInfo{Name: name, Role: c.folderRole(name, nil), UIDValidity: data.UIDValidity, UIDNext: uint32(data.UIDNext), HighestModSeq: data.HighestModSeq}
 	if data.NumMessages != nil {
 		f.Total = *data.NumMessages
 	}

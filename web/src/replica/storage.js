@@ -1,3 +1,5 @@
+import {mailboxHeaders} from '../accounts.js'
+
 export const stores=['snapshots','bodies','bodyUsage','drafts','transactions','settings','meta','folders','cursor','tombstones','meta-stage','folders-stage']
 export function open(name){return new Promise((resolve,reject)=>{const request=indexedDB.open(name,5);request.onupgradeneeded=event=>{for(const store of stores)if(!request.result.objectStoreNames.contains(store))request.result.createObjectStore(store,{keyPath:'key'});if(event.oldVersion>0&&event.oldVersion<4)request.transaction.objectStore('bodies').clear()};request.onsuccess=()=>{request.result.onversionchange=()=>request.result.close();resolve(request.result)};request.onblocked=()=>reject(new Error('Close older mail tabs to update local storage.'));request.onerror=()=>reject(request.error)})}
 export function read(db,store,key){return new Promise((resolve,reject)=>{const request=db.transaction(store).objectStore(store).get(key);request.onsuccess=()=>resolve(request.result?.value);request.onerror=()=>reject(request.error)})}
@@ -14,12 +16,12 @@ function updateQueued(db,record){return new Promise((resolve,reject)=>{
  request.onsuccess=()=>{if(request.result){exists=true;const cursor=tx.objectStore('cursor').get('sync');cursor.onsuccess=()=>{if(record.status==='awaiting-sync'&&record.ackCursor&&record.ackCursor<=(cursor.result?.value||0))store.delete(record.id);else store.put({key:record.id,value:record})}}}
  tx.oncomplete=()=>resolve(exists);tx.onerror=()=>reject(tx.error)
 })}
-export async function drainQueue(db,{owner,account},emit){
+export async function drainQueue(db,{owner,account,mailboxId},emit){
   let progressed=0
   const queued=(await all(db,'transactions')).filter(tx=>tx.status==='pending').sort((a,b)=>a.created-b.created)
   for(const tx of queued){
     let response
-    try{response=await fetch(tx.path,{method:tx.method||'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Mail-Owner':owner,'X-Mail-Account':account},body:JSON.stringify(tx.body)})}
+    try{response=await fetch(tx.path,{method:tx.method||'POST',credentials:'same-origin',headers:{'Content-Type':'application/json',...mailboxHeaders(owner,account,mailboxId)},body:JSON.stringify(tx.body)})}
     catch{emit({type:'offline'});break}
     if(response.status===401||response.status===403||response.status===409&&response.headers.get('X-Mail-Account-Changed')==='1'){emit({type:'auth-required'});break}
     if(response.status>=500){emit({type:'sync-disconnected',error:'Server is temporarily unavailable; actions remain queued.'});break}

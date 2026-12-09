@@ -4,10 +4,11 @@ import {address,matches,role,conversations,rebase,searchTokens} from '../model.j
 import {cacheBody} from './body-cache.js'
 import {syncRetryDelay} from './retry-delay.js'
 import {bodyKey as rawKey,prefetchMessages} from './body-prefetch.js'
-let db,owner='',account='',draining=false,historyTask,streamController,syncTask,announceTimer,cursor=0,localWrites=Promise.resolve()
+import {mailboxHeaders,replicaName} from '../accounts.js'
+let db,owner='',account='',mailboxId,draining=false,historyTask,streamController,syncTask,announceTimer,cursor=0,localWrites=Promise.resolve()
 let status={phase:'connecting',ready:false,imported:0,total:0},prefs={vip:[]}
 const ports=new Set(),metadata=new Map(),folders=new Map(),indexed=new Map(),words=new Map(),bodyRequests=new Map(),tombstones=new Map()
-const mirrorChannel=typeof BroadcastChannel==='undefined'?null:new BroadcastChannel('terminal-mail-replica')
+let mirrorChannel
 let syncLockHeld=false
 let prefetchTimer,prefetching=false,prefetchQueue=[],cacheWarning=false,bodyGeneration=0
 const remoteSearches=new Map(),portQueries=new Map(),bodySearches=new Map()
@@ -16,7 +17,7 @@ const read=(store,key)=>storageRead(db,store,key)
 const all=store=>storageAll(db,store)
 const write=(store,key,value)=>storageWrite(db,store,key,value)
 const remove=(store,key)=>storageRemove(db,store,key)
-const headers=()=>({'X-Mail-Owner':owner,'X-Mail-Account':account})
+const headers=()=>mailboxHeaders(owner,account,mailboxId)
 const tokenWords=text=>text.toLowerCase().match(/[\p{L}\p{N}@._-]+/gu)||[]
 function searchRow(raw){const who=raw.from?.replace(/\s*<[^>]+>/,'')||'';return {...raw,who,em:address(raw.from),subj:raw.subject||'',snip:raw.snippet||'',f:role(raw.folder),un:raw.unread,fl:raw.flagColor,att:raw.attachments?.length||(raw.hasAttachments?1:0)}}
 function indexMessage(raw){
@@ -30,12 +31,12 @@ function indexMessage(raw){
 function deleteMessage(key){const row=indexed.get(key);if(row)for(const word of row.words){const set=words.get(word);set?.delete(key);if(!set?.size)words.delete(word)};indexed.delete(key);metadata.delete(key)}
 // Throttle, not debounce: history backfill announces per page, and every mirror makes each tab requery and redraw.
 function announce(){announceTimer??=setTimeout(()=>{announceTimer=null;const update={type:'mirror',syncId:cursor,status,folders:[...folders.values()],prefs};broadcast(update);if(syncLockHeld)mirrorChannel?.postMessage({type:'refresh'})},100)}
-mirrorChannel?.addEventListener('message',({data})=>{
+function onMirrorMessage({data}){
  if(data.type==='retry'){if(data.owner===owner&&data.account===account&&syncLockHeld)retrySync();return}
  if(db)localWrite(async()=>{await hydrate();broadcast({type:'mirror',syncId:cursor,status,folders:[...folders.values()],prefs})}).catch(err=>broadcast({type:'storage-error',error:err.message}))
-})
+}
 async function queueStatus(){const txs=await all('transactions');broadcast({type:'queue',pending:txs.filter(tx=>['pending','awaiting-sync'].includes(tx.status)).length,rejected:txs.filter(tx=>tx.status==='rejected')})}
-async function drain(){if(draining||!db)return;draining=true;let progressed=0;try{progressed=await drainQueue(db,{owner,account},broadcast)}catch(err){broadcast({type:'storage-error',error:err.message})}finally{draining=false}if(progressed&&(await all('transactions')).some(tx=>tx.status==='pending'))setTimeout(drain,0)}
+async function drain(){if(draining||!db)return;draining=true;let progressed=0;try{progressed=await drainQueue(db,{owner,account,mailboxId},broadcast)}catch(err){broadcast({type:'storage-error',error:err.message})}finally{draining=false}if(progressed&&(await all('transactions')).some(tx=>tx.status==='pending'))setTimeout(drain,0)}
 function localWrite(run){const pending=localWrites.then(run);localWrites=pending.catch(()=>{});return pending}
 async function hydrate(){
   metadata.clear();indexed.clear();words.clear();folders.clear();tombstones.clear()
@@ -155,7 +156,7 @@ async function synchronize(){
     }
     }
     if(navigator.locks?.request){
-      try{await navigator.locks.request('terminal-mail-sync',{mode:'exclusive',signal},async()=>{syncLockHeld=true;try{await loop()}finally{syncLockHeld=false}})}
+      try{await navigator.locks.request(replicaName(owner,account,mailboxId)+':sync',{mode:'exclusive',signal},async()=>{syncLockHeld=true;try{await loop()}finally{syncLockHeld=false}})}
       catch(err){if(!signal.aborted)throw err}
     }else{syncLockHeld=true;try{await loop()}finally{syncLockHeld=false}}
   })().finally(()=>{syncTask=null})
@@ -277,9 +278,12 @@ async function body(args){
 function cancelBodies(){bodyGeneration++;clearTimeout(prefetchTimer);prefetchQueue=[];for(const pending of bodyRequests.values())pending.controller.abort();bodyRequests.clear()}
 async function handle(op,args,port){
   if(op==='init'){
-    if(db&&(owner!==args.owner||account!==args.account))throw new Error('Replica account mismatch')
-    owner=args.owner;account=args.account;if(!db)db=await open('terminal-mail:'+owner+':'+account)
-    await write('settings','identity',{owner,account})
+    if(db&&(owner!==args.owner||account!==args.account||mailboxId!==args.mailboxId))throw new Error('Replica account mismatch')
+    owner=args.owner;account=args.account;mailboxId=args.mailboxId
+    const name=replicaName(owner,account,mailboxId)
+    if(typeof BroadcastChannel!=='undefined'&&!mirrorChannel){mirrorChannel=new BroadcastChannel(name);mirrorChannel.addEventListener('message',onMirrorMessage)}
+    if(!db)db=await open(name)
+    await write('settings','identity',{owner,account,mailboxId})
     await localWrite(hydrate)
     await queueStatus();announce();drain();synchronize();return true
   }

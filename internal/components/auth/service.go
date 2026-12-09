@@ -35,6 +35,9 @@ CREATE INDEX IF NOT EXISTS auth_expires ON auth (expires);
 CREATE INDEX IF NOT EXISTS auth_email_kind ON auth (email, kind);
 CREATE INDEX IF NOT EXISTS auth_family ON auth (family) WHERE family <> '';
 CREATE TABLE IF NOT EXISTS accounts (email text PRIMARY KEY, icloud_email text NOT NULL DEFAULT '', secret bytea);
+CREATE TABLE IF NOT EXISTS linked_mailboxes (
+	owner text NOT NULL, address text NOT NULL, provider text NOT NULL CHECK (provider IN ('icloud', 'gmail')),
+	scope text NOT NULL UNIQUE, secret bytea NOT NULL, PRIMARY KEY (owner, address));
 CREATE TABLE IF NOT EXISTS identities (subject text PRIMARY KEY, email text NOT NULL UNIQUE, created timestamptz NOT NULL);`
 
 const recordCols = `id, subject, kind, email, expires, data, client_id, redirect, challenge, resource, family, created, last_used`
@@ -231,7 +234,7 @@ func (s *Service) Credentials(ctx context.Context, email string) (string, string
 }
 
 func (s *Service) ConnectedOwners(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, "SELECT email FROM accounts WHERE secret IS NOT NULL AND length(secret) > 0")
+	rows, err := s.pool.Query(ctx, "SELECT email FROM accounts WHERE secret IS NOT NULL AND length(secret) > 0 UNION ALL SELECT scope FROM linked_mailboxes")
 	if err != nil {
 		return nil, err
 	}

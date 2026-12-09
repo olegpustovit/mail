@@ -5,6 +5,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/olegpustovit/mail/internal/mailprovider"
 )
 
 func TestCancelledSetupClosesWireDuringGreeting(t *testing.T) {
@@ -13,7 +15,7 @@ func TestCancelledSetupClosesWireDuringGreeting(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, err := newClientConnection(ctx, client, "eval@example.test", "owned-fixture-password")
+		_, err := newClientConnection(ctx, client, mailprovider.ICloud, "eval@example.test", "owned-fixture-password")
 		done <- err
 	}()
 	cancel()
@@ -32,7 +34,7 @@ func TestCancelledSetupClosesWireDuringLogin(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		_, err := newClientConnection(ctx, client, "eval@example.test", "owned-fixture-password")
+		_, err := newClientConnection(ctx, client, mailprovider.ICloud, "eval@example.test", "owned-fixture-password")
 		done <- err
 	}()
 	_, err := server.Write([]byte("* OK [CAPABILITY IMAP4rev1] owned server ready\r\n"))

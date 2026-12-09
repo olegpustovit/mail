@@ -15,15 +15,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/olegpustovit/mail/imap"
 	"github.com/olegpustovit/mail/internal/mailmessage"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 )
 
-const (
-	smtpServer = "smtp.mail.me.com"
-	smtpPort   = 587
-)
+const smtpPort = "587"
 
 // Client handles SMTP operations for sending emails
 type Client struct {
+	provider mailprovider.Provider
 	username string
 	password string
 	submit   func(context.Context, string, []string, []byte) error
@@ -41,14 +40,19 @@ type SendOptions struct {
 	Attachments []mailmessage.Attachment
 }
 
-// NewClient creates a new SMTP client
+// NewClient creates a new SMTP client configured for iCloud.
 func NewClient(username, password string, saveSent func(context.Context, []byte) error) *Client {
-	c := &Client{username: username, password: password, saveSent: saveSent}
+	return NewClientForProvider(mailprovider.ICloud, username, password, saveSent)
+}
+
+// NewClientForProvider creates an SMTP client for the selected provider.
+func NewClientForProvider(provider mailprovider.Provider, username, password string, saveSent func(context.Context, []byte) error) *Client {
+	c := &Client{provider: provider, username: username, password: password, saveSent: saveSent}
 	c.submit = c.send
 	return c
 }
 
-// The account owner maintains these identities; iCloud validates ownership on send.
+// The account owner maintains these identities; the provider validates ownership on send.
 func (c *Client) SetAliases(addresses []string) { c.aliases = addresses }
 
 // SentCopyError means SMTP accepted the message; callers must not retry sending it.
@@ -61,6 +65,10 @@ func (e *SentCopyError) Unwrap() error { return e.Err }
 
 // SendEmail sends an email via SMTP
 func (c *Client) SendEmail(ctx context.Context, from string, to []string, subject, body string, opts SendOptions) error {
+	host := c.provider.SMTPHost()
+	if host == "" {
+		return fmt.Errorf("unsupported mail provider %q", c.provider)
+	}
 	if strings.ContainsAny(subject, "\r\n") || len(subject) > 1000 || len(body) > 1<<20 || len(to)+len(opts.CC)+len(opts.BCC) > 100 {
 		return fmt.Errorf("invalid message headers or size")
 	}
@@ -72,6 +80,9 @@ func (c *Client) SendEmail(ctx context.Context, from string, to []string, subjec
 		}
 	}
 	if !allowed {
+		if c.provider == mailprovider.Gmail {
+			return fmt.Errorf("from address must match the authenticated Gmail account")
+		}
 		return fmt.Errorf("from address must match the authenticated iCloud account")
 	}
 	to, err = envelopeAddresses(to)
@@ -124,7 +135,7 @@ func (c *Client) SendEmail(ctx context.Context, from string, to []string, subjec
 	h.SetSubject(subject)
 
 	// Generate Message-ID
-	messageID := fmt.Sprintf("<%s@%s>", uuid.New().String(), smtpServer)
+	messageID := fmt.Sprintf("<%s@%s>", uuid.New().String(), host)
 	h.Set("Message-ID", messageID)
 
 	// Set custom headers
@@ -143,11 +154,16 @@ func (c *Client) SendEmail(ctx context.Context, from string, to []string, subjec
 	recipients = append(recipients, opts.CC...)
 	recipients = append(recipients, opts.BCC...)
 
-	if c.saveSent == nil {
+	// Gmail's submission server files its own Sent copy.
+	saveSent := c.provider != mailprovider.Gmail
+	if saveSent && c.saveSent == nil {
 		return fmt.Errorf("sent mailbox storage is not configured")
 	}
 	if err := c.submit(ctx, from, recipients, raw); err != nil {
 		return err
+	}
+	if !saveSent {
+		return nil
 	}
 	// Finish filing an accepted message even if the requesting client disconnects.
 	archiveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -159,7 +175,8 @@ func (c *Client) SendEmail(ctx context.Context, from string, to []string, subjec
 }
 
 func (c *Client) send(ctx context.Context, from string, recipients []string, message []byte) error {
-	addr := fmt.Sprintf("%s:%d", smtpServer, smtpPort)
+	host := c.provider.SMTPHost()
+	addr := net.JoinHostPort(host, smtpPort)
 	dialer := net.Dialer{Timeout: 30 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -175,7 +192,7 @@ func (c *Client) send(ctx context.Context, from string, recipients []string, mes
 	if err := conn.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("failed to set SMTP deadline: %w", err)
 	}
-	client, err := netsmtp.NewClient(conn, smtpServer)
+	client, err := netsmtp.NewClient(conn, host)
 	if err != nil {
 		return fmt.Errorf("failed to start SMTP session: %w", err)
 	}
@@ -186,10 +203,10 @@ func (c *Client) send(ctx context.Context, from string, recipients []string, mes
 	if ok, _ := client.Extension("STARTTLS"); !ok {
 		return fmt.Errorf("SMTP server does not support required STARTTLS")
 	}
-	if err := client.StartTLS(&tls.Config{ServerName: smtpServer, MinVersion: tls.VersionTLS12}); err != nil {
+	if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
 		return fmt.Errorf("SMTP TLS negotiation failed: %w", err)
 	}
-	if err := client.Auth(netsmtp.PlainAuth("", c.username, c.password, smtpServer)); err != nil {
+	if err := client.Auth(netsmtp.PlainAuth("", c.username, c.password, host)); err != nil {
 		return fmt.Errorf("SMTP authentication failed: %w", err)
 	}
 	if err := client.Mail(from); err != nil {

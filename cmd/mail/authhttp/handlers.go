@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
-	icloudimap "github.com/olegpustovit/mail/imap"
 	"html/template"
 	"io"
 	"net/http"
@@ -19,11 +18,14 @@ import (
 
 	"github.com/olegpustovit/mail/internal/components/auth"
 	"github.com/olegpustovit/mail/internal/httpcancel"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 )
 
 type Handler struct {
 	InvalidateAccount func(context.Context, string, bool) error
 	ValidateAccount   func(context.Context, string, string, string) error
+	ValidateMailbox   func(context.Context, string, mailprovider.Provider, string, string) error
+	mailboxLocks      [32]sync.Mutex
 	s                 *auth.Service
 	id                *idclient.Client
 	mu                sync.Mutex
@@ -44,6 +46,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/me", h.access(h.me))
 	mux.HandleFunc("PUT /api/account", h.access(h.account))
 	mux.HandleFunc("DELETE /api/account", h.access(h.account))
+	mux.HandleFunc("POST /api/accounts", h.access(h.linkMailbox))
+	mux.HandleFunc("DELETE /api/accounts", h.access(h.unlinkMailbox))
 	mux.HandleFunc("GET /api/clients", h.access(h.clients))
 	mux.HandleFunc("DELETE /api/clients/{id}", h.access(h.clients))
 	mux.HandleFunc("GET /api/sessions", h.access(h.sessions))
@@ -121,23 +125,6 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Clear-Site-Data", `"storage"`)
 	w.WriteHeader(204)
 }
-func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
-	email, e := h.Session(r)
-	if e != nil {
-		fail(w, 401, "login_required")
-		return
-	}
-	a, e := h.s.Account(r.Context(), email)
-	if e != nil {
-		fail(w, 500, "account_unavailable")
-		return
-	}
-	jsonResponse(w, 200, struct {
-		Email       string `json:"email"`
-		Connected   bool   `json:"connected"`
-		ICloudEmail string `json:"icloud_email"`
-	}{email, len(a.Secret) > 0, a.ICloudEmail})
-}
 func (h *Handler) account(w http.ResponseWriter, r *http.Request) {
 	if !h.origin(r) {
 		fail(w, 403, "invalid_origin")
@@ -148,8 +135,9 @@ func (h *Handler) account(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "login_required")
 		return
 	}
+	unlock := h.lockMailbox(email)
+	defer unlock()
 	if r.Method == "DELETE" {
-
 		e = h.s.DeleteAccount(r.Context(), email)
 	} else {
 		var input struct {
@@ -166,16 +154,18 @@ func (h *Handler) account(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "valid_email_and_app_specific_password_required")
 			return
 		}
-		if h.ValidateAccount != nil {
-			err = h.ValidateAccount(r.Context(), email, input.Email, input.Password)
-		} else {
-			connection, connectErr := icloudimap.NewClientContext(r.Context(), input.Email, input.Password)
-			err = connectErr
-			if err == nil {
-				_, err = connection.ListFolders(r.Context())
-				err = errors.Join(err, connection.Close())
+		boxes, err := h.s.Mailboxes(r.Context(), email)
+		if err != nil {
+			fail(w, 500, "account_unavailable")
+			return
+		}
+		for _, box := range boxes {
+			if box.Scope != email && strings.EqualFold(input.Email, box.Address) {
+				fail(w, 409, "mailbox_already_linked")
+				return
 			}
 		}
+		err = h.validateMailbox(r.Context(), email, mailprovider.ICloud, input.Email, input.Password)
 		if err != nil {
 			fail(w, 400, "icloud_login_failed_check_app_specific_password")
 			return
@@ -187,13 +177,7 @@ func (h *Handler) account(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "account_update_failed")
 		return
 	}
-	if h.InvalidateAccount != nil {
-		if err := h.InvalidateAccount(r.Context(), email, r.Method == "DELETE"); err != nil {
-			fail(w, 500, "account_update_failed")
-			return
-		}
-	}
-	w.WriteHeader(204)
+	h.finishMailboxChange(w, r, email, r.Method == "DELETE")
 }
 func (h *Handler) metadata(w http.ResponseWriter, r *http.Request) {
 	b := h.s.Config.BaseURL

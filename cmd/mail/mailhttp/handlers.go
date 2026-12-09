@@ -16,6 +16,7 @@ import (
 
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/olegpustovit/mail/imap"
+	"github.com/olegpustovit/mail/internal/components/auth"
 	"github.com/olegpustovit/mail/internal/components/mailsync"
 	"github.com/olegpustovit/mail/internal/mailmcp"
 	"github.com/olegpustovit/mail/internal/mailmessage"
@@ -63,7 +64,7 @@ func New(resolve mailmcp.Resolver, origin string, state *mailsync.Service, owner
 	mux.HandleFunc("GET /api/mail/operations", h.operations)
 	mux.HandleFunc("POST /api/mail/operations/{id}/{action}", h.operations)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if owner != nil && r.Header.Get("X-Mail-Owner") != owner(r.Context()) {
+		if owner != nil && r.Header.Get("X-Mail-Owner") != auth.MailboxOwner(owner(r.Context())) {
 			respond(w, 403, map[string]string{"error": "account_changed_reload_before_retrying"})
 			return
 		}

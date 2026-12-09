@@ -17,29 +17,34 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/olegpustovit/mail/imap"
+	"github.com/olegpustovit/mail/internal/components/auth"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 	"github.com/olegpustovit/mail/internal/pg"
 	"github.com/olegpustovit/mail/smtp"
 	"github.com/olegpustovit/mail/tools"
 )
 
 type Service struct {
-	access      AccessGuard
-	pool        *pgxpool.Pool
-	credentials func(context.Context, string) (string, string, error)
-	cipher      cipher.AEAD
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	mu          sync.Mutex
-	sessions    map[string]map[commandLane]*session
-	owners      map[string]*ownerState
-	monitors    map[string]*monitor
-	dialSync    func(context.Context, string, string, func()) (syncTransport, error)
-	dialCommand func(context.Context, string, string) (*Connection, error)
-	prefetch    chan prefetchRequest
-	pushSession func(context.Context, string, string) (bool, error)
-	pushSubject string
-	pushHTTP    *http.Client
+	access             AccessGuard
+	pool               *pgxpool.Pool
+	credentials        func(context.Context, string) (string, string, error)
+	mailboxCredentials func(context.Context, string) (mailprovider.Provider, string, string, error)
+	cipher             cipher.AEAD
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
+	mu                 sync.Mutex
+	sessions           map[string]map[commandLane]*session
+	owners             map[string]*ownerState
+	monitors           map[string]*monitor
+	dialSync           func(context.Context, string, string, func()) (syncTransport, error)
+	dialCommand        func(context.Context, string, string) (*Connection, error)
+	dialMailboxSync    func(context.Context, mailprovider.Provider, string, string, func()) (syncTransport, error)
+	dialMailboxCommand func(context.Context, mailprovider.Provider, string, string) (*Connection, error)
+	prefetch           chan prefetchRequest
+	pushSession        func(context.Context, string, string) (bool, error)
+	pushSubject        string
+	pushHTTP           *http.Client
 }
 
 type Connection struct {
@@ -66,8 +71,20 @@ type commandClient interface {
 }
 
 func (s *Service) Account(ctx context.Context, owner string) (string, error) {
-	address, _, err := s.credentials(ctx, owner)
+	_, address, _, err := s.lookupCredentials(ctx, owner)
 	return address, err
+}
+
+func (s *Service) lookupCredentials(ctx context.Context, owner string) (mailprovider.Provider, string, string, error) {
+	if s.mailboxCredentials != nil {
+		return s.mailboxCredentials(ctx, owner)
+	}
+	address, password, err := s.credentials(ctx, owner)
+	return mailprovider.ICloud, address, password, err
+}
+
+func credentialFingerprint(provider mailprovider.Provider, address, password string) [32]byte {
+	return sha256.Sum256([]byte(string(provider) + "\x00" + address + "\x00" + password))
 }
 
 type session struct {
@@ -86,7 +103,17 @@ const (
 func New(ctx context.Context, dsn, key string, credentials func(context.Context, string) (string, string, error), guards ...AccessGuard) (*Service, error) {
 	return newService(ctx, dsn, key, credentials, "", guards...)
 }
+
+// NewWithMailboxes resolves credentials by mailbox scope for hosted sync.
+func NewWithMailboxes(ctx context.Context, dsn, key string, credentials func(context.Context, string) (mailprovider.Provider, string, string, error), guards ...AccessGuard) (*Service, error) {
+	return openService(ctx, dsn, key, "", &Service{mailboxCredentials: credentials}, guards...)
+}
+
 func newService(ctx context.Context, dsn, key string, credentials func(context.Context, string) (string, string, error), schema string, guards ...AccessGuard) (*Service, error) {
+	return openService(ctx, dsn, key, schema, &Service{credentials: credentials}, guards...)
+}
+
+func openService(ctx context.Context, dsn, key, schema string, s *Service, guards ...AccessGuard) (*Service, error) {
 	decoded, err := base64.StdEncoding.DecodeString(key)
 	if err != nil || len(decoded) != 32 {
 		return nil, errors.New("invalid mail encryption key")
@@ -108,18 +135,13 @@ func newService(ctx context.Context, dsn, key string, credentials func(context.C
 		return nil, fmt.Errorf("migrate mail sync: %w", err)
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
-	s := &Service{pool: pool, cipher: aead, credentials: credentials, ctx: workerCtx, cancel: cancel, sessions: map[string]map[commandLane]*session{}, owners: map[string]*ownerState{}, monitors: map[string]*monitor{}, prefetch: make(chan prefetchRequest, 16), dialSync: func(ctx context.Context, address, password string, notify func()) (syncTransport, error) {
-		return imap.NewSyncClient(ctx, address, password, notify)
-	}}
+	s.pool, s.cipher, s.ctx, s.cancel = pool, aead, workerCtx, cancel
+	s.sessions = map[string]map[commandLane]*session{}
+	s.owners = map[string]*ownerState{}
+	s.monitors = map[string]*monitor{}
+	s.prefetch = make(chan prefetchRequest, 16)
 	if len(guards) > 0 {
 		s.access = guards[0]
-	}
-	s.dialCommand = func(ctx context.Context, address, password string) (*Connection, error) {
-		client, err := imap.NewClientContext(ctx, address, password)
-		if err != nil {
-			return nil, err
-		}
-		return &Connection{Mail: client, Sender: smtp.NewClient(address, password, client.SaveSent), Address: address}, nil
 	}
 	pg.Sweep(workerCtx, pool, time.Minute, append(append([]string{sweepChangelog}, sweepMoves...), sweepOutbox...)...)
 	fail := func(err error) (*Service, error) {
@@ -140,6 +162,20 @@ func newService(ctx context.Context, dsn, key string, credentials func(context.C
 	go s.runRules()
 	go s.runPrefetch()
 	return s, nil
+}
+
+func (s *Service) connectCommand(ctx context.Context, provider mailprovider.Provider, address, password string) (*Connection, error) {
+	if s.dialMailboxCommand != nil {
+		return s.dialMailboxCommand(ctx, provider, address, password)
+	}
+	if provider == mailprovider.ICloud && s.dialCommand != nil {
+		return s.dialCommand(ctx, address, password)
+	}
+	client, err := imap.NewClientForProvider(ctx, provider, address, password)
+	if err != nil {
+		return nil, err
+	}
+	return &Connection{Mail: client, Sender: smtp.NewClientForProvider(provider, address, password, client.SaveSent), Address: address}, nil
 }
 
 // Acquire shares one serialized command connection across browser and MCP requests.
@@ -193,18 +229,18 @@ func (s *Service) acquire(ctx context.Context, owner string, lane commandLane) (
 		return nil, nil, s.ctx.Err()
 	}
 	release := sync.OnceFunc(func() { <-entry.gate })
-	address, password, err := s.credentials(ctx, owner)
+	provider, address, password, err := s.lookupCredentials(ctx, owner)
 	if err != nil {
 		release()
 		return nil, nil, err
 	}
-	fingerprint := sha256.Sum256([]byte(address + "\x00" + password))
+	fingerprint := credentialFingerprint(provider, address, password)
 	if entry.connection != nil && (entry.fingerprint != fingerprint || entry.connection.Mail.Closed()) {
 		_ = entry.connection.Mail.Close()
 		entry.connection = nil
 	}
 	if entry.connection == nil {
-		connection, err := s.dialCommand(ctx, address, password)
+		connection, err := s.connectCommand(ctx, provider, address, password)
 		if err != nil {
 			release()
 			return nil, nil, err
@@ -233,8 +269,12 @@ func (s *Service) acquire(ctx context.Context, owner string, lane commandLane) (
 	return borrowed, releaseBorrowed, nil
 }
 
-// Credential checks borrow the command slot instead of opening a third IMAP session.
 func (s *Service) ValidateAccount(ctx context.Context, owner, address, password string) error {
+	return s.ValidateMailbox(ctx, owner, mailprovider.ICloud, address, password)
+}
+
+// ValidateMailbox checks the supplied credentials without saving them.
+func (s *Service) ValidateMailbox(ctx context.Context, owner string, provider mailprovider.Provider, address, password string) error {
 	s.mu.Lock()
 	entries := make([]*session, 0, len(s.sessions[owner]))
 	for _, entry := range s.sessions[owner] {
@@ -246,12 +286,12 @@ func (s *Service) ValidateAccount(ctx context.Context, owner, address, password 
 			return err
 		}
 	}
-	client, err := imap.NewClientContext(ctx, address, password)
+	connection, err := s.connectCommand(ctx, provider, address, password)
 	if err != nil {
 		return err
 	}
-	_, err = client.ListFolders(ctx)
-	return errors.Join(err, client.Close())
+	_, err = connection.Mail.ListFolders(ctx)
+	return errors.Join(err, connection.Mail.Close())
 }
 
 func (s *Service) Invalidate(ctx context.Context, owner string, disconnect bool) error {
@@ -293,6 +333,15 @@ func (s *Service) Invalidate(ctx context.Context, owner string, disconnect bool)
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	for _, table := range []string{"mail_messages", "mail_folders", "mail_thread_nodes", "mail_changelog", "mail_push_devices", "mail_rule_jobs", "mail_rule_applications", "mail_sync_status"} {
 		if _, err = tx.Exec(ctx, "DELETE FROM "+table+" WHERE owner = $1", owner); err != nil {
+			return err
+		}
+	}
+	// Legacy owners can relink under the same key. Newly linked mailboxes get a fresh scope.
+	if auth.MailboxID(owner) != "" {
+		if _, err = tx.Exec(ctx, "DELETE FROM mail_preferences WHERE id = $1", owner); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, "DELETE FROM mail_sync_counters WHERE owner = $1", owner); err != nil {
 			return err
 		}
 	}

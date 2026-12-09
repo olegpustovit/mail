@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/olegpustovit/mail/imap"
 	"net/mail"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/olegpustovit/mail/imap"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 )
 
 func TestSendEmailRejectsImpersonationAndUnsafeHeaders(t *testing.T) {
@@ -131,6 +133,50 @@ func TestSendArchiveFailures(t *testing.T) {
 			}
 			if tc.sendErr != nil && (!errors.Is(err, tc.sendErr) || errors.As(err, &copyErr)) {
 				t.Fatalf("expected SMTP error: %v", err)
+			}
+		})
+	}
+}
+
+func TestProviderControlsSMTPSubmissionAndSentCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name, address, host string
+		provider            mailprovider.Provider
+		configureSaver      bool
+		wantCopies          int
+	}{
+		{"Gmail Workspace", "person@example.test", "smtp.gmail.com", mailprovider.Gmail, true, 0},
+		{"Gmail needs no Sent callback", "person@example.test", "smtp.gmail.com", mailprovider.Gmail, false, 0},
+		{"legacy Gmail-shaped address", "person@gmail.com", "smtp.mail.me.com", mailprovider.ICloud, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var submissions, copies int
+			var saveSent func(context.Context, []byte) error
+			if tc.configureSaver {
+				saveSent = func(context.Context, []byte) error { copies++; return nil }
+			}
+			var c *Client
+			if tc.provider == mailprovider.ICloud {
+				c = NewClient(tc.address, "synthetic-password", saveSent)
+			} else {
+				c = NewClientForProvider(tc.provider, tc.address, "synthetic-password", saveSent)
+			}
+			c.submit = func(_ context.Context, from string, _ []string, raw []byte) error {
+				submissions++
+				msg, err := mail.ReadMessage(bytes.NewReader(raw))
+				if err != nil {
+					return err
+				}
+				if from != tc.address || !strings.HasSuffix(msg.Header.Get("Message-ID"), "@"+tc.host+">") {
+					t.Fatalf("unexpected submission: sender=%q Message-ID=%q", from, msg.Header.Get("Message-ID"))
+				}
+				return nil
+			}
+			if err := c.SendEmail(t.Context(), tc.address, []string{"to@example.test"}, "Test", "Body", SendOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if submissions != 1 || copies != tc.wantCopies {
+				t.Fatalf("SMTP submissions=%d, Sent appends=%d", submissions, copies)
 			}
 		})
 	}

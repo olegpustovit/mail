@@ -47,20 +47,21 @@ func (*cachedMailboxFake) UIDValidity(context.Context, string) (uint32, error) {
 func TestCachedBodyDoesNotWaitForIMAPAndStillRequiresIdentity(t *testing.T) {
 	h := New(func(context.Context) (mailmcp.Dependencies, error) {
 		return mailmcp.Dependencies{IMAP: &cachedMailboxFake{}, FromEmail: "me@icloud.com"}, nil
-	}, "https://mail.microapps.space", nil, func(context.Context) string { return "alice" }, nil)
+	}, "https://mail.microapps.space", nil, func(context.Context) string { return "alice\nmailbox-id" }, nil)
 	for _, tc := range []struct {
-		account, validity string
-		status            int
+		owner, account, validity string
+		status                   int
 	}{
-		{"me@icloud.com", "7", 200},
-		{"other@icloud.com", "7", 409},
-		{"me@icloud.com", "0", 400},
-		{"me@icloud.com", "4294967296", 400},
-		{"me@icloud.com", "invalid", 400},
-		{"me@icloud.com", "8", 502},
+		{"alice", "me@icloud.com", "7", 200},
+		{"other", "me@icloud.com", "7", 403},
+		{"alice", "other@icloud.com", "7", 409},
+		{"alice", "me@icloud.com", "0", 400},
+		{"alice", "me@icloud.com", "4294967296", 400},
+		{"alice", "me@icloud.com", "invalid", 400},
+		{"alice", "me@icloud.com", "8", 502},
 	} {
 		r := httptest.NewRequest("GET", "/api/mail/message?folder=INBOX&id=42&validity="+tc.validity, nil)
-		r.Header.Set("X-Mail-Owner", "alice")
+		r.Header.Set("X-Mail-Owner", tc.owner)
 		r.Header.Set("X-Mail-Account", tc.account)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)

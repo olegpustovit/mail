@@ -2,7 +2,6 @@ package mailsync
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/olegpustovit/mail/imap"
+	"github.com/olegpustovit/mail/internal/mailprovider"
 	"github.com/olegpustovit/mail/smtp"
 )
 
@@ -39,6 +39,7 @@ type refreshRequest struct {
 }
 type monitor struct {
 	owner, account, password string
+	provider                 mailprovider.Provider
 	fingerprint              [32]byte
 	ctx                      context.Context
 	cancel                   context.CancelFunc
@@ -63,11 +64,11 @@ func (s *Service) Start(ctx context.Context, owner string) (*monitor, error) {
 		s.mu.Lock()
 		generation := state.generation
 		s.mu.Unlock()
-		account, password, err := s.credentials(ctx, owner)
+		provider, account, password, err := s.lookupCredentials(ctx, owner)
 		if err != nil {
 			return nil, err
 		}
-		fingerprint := sha256.Sum256([]byte(account + "\x00" + password))
+		fingerprint := credentialFingerprint(provider, account, password)
 		workCtx, release, err := s.ownerWork(s.ctx, owner)
 		if err != nil {
 			return nil, err
@@ -93,7 +94,7 @@ func (s *Service) Start(ctx context.Context, owner string) (*monitor, error) {
 		}
 		old := s.monitors[owner]
 		workerCtx, cancel := context.WithCancel(workCtx)
-		m := &monitor{owner: owner, account: account, password: password, fingerprint: fingerprint, ctx: workerCtx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}), wake: make(chan struct{}, 1), requests: make(chan refreshRequest, 16), folders: map[string]Folder{}, messages: map[string]map[uint32]Metadata{}}
+		m := &monitor{owner: owner, account: account, password: password, provider: provider, fingerprint: fingerprint, ctx: workerCtx, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{}), wake: make(chan struct{}, 1), requests: make(chan refreshRequest, 16), folders: map[string]Folder{}, messages: map[string]map[uint32]Metadata{}}
 		s.monitors[owner] = m
 		s.wg.Add(1)
 		s.mu.Unlock()
@@ -166,10 +167,20 @@ func (s *Service) change(ctx context.Context, owner, actor, txID string, folders
 		return ctx.Err()
 	}
 }
+func (s *Service) connectSync(ctx context.Context, provider mailprovider.Provider, address, password string, notify func()) (syncTransport, error) {
+	if s.dialMailboxSync != nil {
+		return s.dialMailboxSync(ctx, provider, address, password, notify)
+	}
+	if provider == mailprovider.ICloud && s.dialSync != nil {
+		return s.dialSync(ctx, address, password, notify)
+	}
+	return imap.NewSyncClientForProvider(ctx, provider, address, password, notify)
+}
+
 func (s *Service) monitor(m *monitor) {
 	backoff := time.Second
 	for m.ctx.Err() == nil {
-		wire, err := s.dialSync(m.ctx, m.account, m.password, func() {
+		wire, err := s.connectSync(m.ctx, m.provider, m.account, m.password, func() {
 			select {
 			case m.wake <- struct{}{}:
 			default:
@@ -189,6 +200,9 @@ func (s *Service) monitor(m *monitor) {
 		if errors.Is(err, imap.ErrSyncAuthentication) {
 			phase = "auth_failed"
 			problem = "iCloud rejected your app-specific password. Relink your account to resume."
+			if m.provider == mailprovider.Gmail {
+				problem = "Gmail rejected your app password. Relink your account to resume."
+			}
 		}
 		_ = s.syncStatus(m, phase, "", problem)
 		delay := backoff + time.Duration(rand.Float64()*float64(backoff)/3) //nolint:gosec // Reconnect jitter is not a security value.

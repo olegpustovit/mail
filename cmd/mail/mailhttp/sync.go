@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/olegpustovit/mail/internal/components/auth"
 )
 
 func (h *handler) bootstrap(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +155,10 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, change := range changes {
+			// Status and preference journal entries use the mailbox scope as their key.
+			if (change.Entity == "status" || change.Entity == "pref") && change.Key == owner {
+				change.Key = auth.MailboxOwner(owner)
+			}
 			data, err := json.Marshal(change)
 			if err != nil {
 				return
@@ -179,7 +185,7 @@ func (h *handler) stream(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			if h.session != nil {
 				email, err := h.session(r)
-				if err != nil || email != owner {
+				if err != nil || email != auth.MailboxOwner(owner) {
 					_, _ = io.WriteString(w, "event: auth_required\ndata: {}\n\n")
 					_ = flush.Flush()
 					return
