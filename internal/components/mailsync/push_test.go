@@ -96,12 +96,21 @@ func TestPushPersistenceRetriesRevocationAndAccountIsolation(t *testing.T) {
 	valid := func(context.Context, string, string) (bool, error) { return validSession, nil }
 	s.ConfigurePush(valid, "https://mail.example.com")
 	registration := pushFixture(t)
+	registration.MailboxID = "new-primary-generation"
 	d, err := s.SavePushDevice(ctx, "owner", "session", registration)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(d.Payload), "opaque-secret") {
 		t.Fatal("subscription stored unencrypted")
+	}
+	cleartext, err := s.open(d.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subscription pushSubscription
+	if err := json.Unmarshal(cleartext, &subscription); err != nil || subscription.MailboxID != registration.MailboxID || subscription.Endpoint != registration.Subscription.Endpoint {
+		t.Fatal("primary mailbox generation did not survive device registration")
 	}
 	encoded, _ := json.Marshal(d)
 	if strings.Contains(string(encoded), "opaque-secret") || strings.Contains(string(encoded), "session") {

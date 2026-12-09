@@ -37,6 +37,12 @@ type PushRegistration struct {
 	Subscription webpush.Subscription `json:"subscription"`
 	Name         string               `json:"name"`
 	Zone         string               `json:"zone"`
+	MailboxID    string               `json:"-"`
+}
+
+type pushSubscription struct {
+	webpush.Subscription
+	MailboxID string `json:"mailboxId,omitempty"`
 }
 type pushKeys struct {
 	ID      string
@@ -163,7 +169,7 @@ func (s *Service) SavePushDevice(ctx context.Context, owner, session string, p P
 	} else if !errors.Is(err, pg.ErrNoRows) {
 		return d, err
 	}
-	raw, err := json.Marshal(p.Subscription)
+	raw, err := json.Marshal(pushSubscription{Subscription: p.Subscription, MailboxID: p.MailboxID})
 	if err != nil {
 		return d, err
 	}
@@ -316,7 +322,7 @@ func (s *Service) pushDevice(ctx context.Context, d PushDevice, valid func(conte
 				if err != nil {
 					return err
 				}
-				var sub webpush.Subscription
+				var sub pushSubscription
 				if err = json.Unmarshal(raw, &sub); err != nil {
 					return err
 				}
@@ -331,11 +337,14 @@ func (s *Service) pushDevice(ctx context.Context, d PushDevice, valid func(conte
 					}
 				}
 				data := map[string]any{"folder": current.Folder, "id": current.ID, "validity": current.UIDValidity, "account": d.Account, "owner": auth.MailboxOwner(d.Owner)}
-				if mailboxID := auth.MailboxID(d.Owner); mailboxID != "" {
-					data["mailboxId"] = mailboxID
+				if sub.MailboxID == "" {
+					sub.MailboxID = auth.MailboxID(d.Owner)
+				}
+				if sub.MailboxID != "" {
+					data["mailboxId"] = sub.MailboxID
 				}
 				payload, _ := json.Marshal(map[string]any{"title": cutText(current.From, 120), "body": cutText(current.Subject, 300), "tag": change.Key, "unread": unread, "data": data})
-				response, sendErr := webpush.SendNotificationWithContext(ctx, payload, &sub, &webpush.Options{HTTPClient: client, Subscriber: subject, VAPIDPublicKey: keys.Public, VAPIDPrivateKey: string(private), TTL: 300, Topic: change.Key[:32], Urgency: webpush.UrgencyNormal})
+				response, sendErr := webpush.SendNotificationWithContext(ctx, payload, &sub.Subscription, &webpush.Options{HTTPClient: client, Subscriber: subject, VAPIDPublicKey: keys.Public, VAPIDPrivateKey: string(private), TTL: 300, Topic: change.Key[:32], Urgency: webpush.UrgencyNormal})
 				code := 0
 				if response != nil {
 					code = response.StatusCode

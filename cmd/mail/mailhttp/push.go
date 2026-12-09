@@ -46,7 +46,7 @@ func (h *handler) push(w http.ResponseWriter, r *http.Request) {
 			respond(w, 401, map[string]string{"error": "login_required"})
 			return
 		}
-		device, err := h.state.SavePushDevice(r.Context(), owner, auth.Hash(cookie.Value), mailsync.PushRegistration{Subscription: registration.Subscription.Subscription, Name: registration.Name, Zone: registration.Zone})
+		device, err := h.state.SavePushDevice(r.Context(), owner, auth.Hash(cookie.Value), mailsync.PushRegistration{Subscription: registration.Subscription.Subscription, Name: registration.Name, Zone: registration.Zone, MailboxID: r.Header.Get("X-Mail-Mailbox")})
 		if err != nil {
 			respond(w, 400, map[string]string{"error": "device_could_not_be_registered"})
 			return

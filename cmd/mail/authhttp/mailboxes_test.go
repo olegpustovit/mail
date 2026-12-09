@@ -25,10 +25,6 @@ func TestLinkGmailMailboxesAlongsideLegacyAccount(t *testing.T) {
 	if err := s.SaveAccount(ctx, owner, legacy, "synthetic-legacy-password"); err != nil {
 		t.Fatal(err)
 	}
-	session := auth.Random()
-	if err := s.Put(ctx, auth.Record{ID: auth.Hash(session), Kind: "session", Email: owner, Expires: time.Now().Add(time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
 	h := New(s)
 	var changedScope string
 	h.ValidateMailbox = func(_ context.Context, _ string, provider mailprovider.Provider, address, got string) error {
@@ -51,23 +47,7 @@ func TestLinkGmailMailboxesAlongsideLegacyAccount(t *testing.T) {
 		}
 		return nil
 	}
-	mux := http.NewServeMux()
-	h.Register(mux)
-	request := func(method, path, address, id, body string, status int) *httptest.ResponseRecorder {
-		t.Helper()
-		r := httptest.NewRequest(method, path, strings.NewReader(body))
-		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: session})
-		r.Header.Set("Origin", s.Config.BaseURL)
-		r.Header.Set("X-Mail-Owner", owner)
-		r.Header.Set("X-Mail-Account", address)
-		r.Header.Set("X-Mail-Mailbox", id)
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, r)
-		if w.Code != status {
-			t.Fatalf("%s %s got %d, want %d: %s", method, path, w.Code, status, w.Body)
-		}
-		return w
-	}
+	request := mailboxRequests(t, s, h, owner)
 	link := func(email, provider, current, generation string, status int) {
 		t.Helper()
 		input, err := json.Marshal(map[string]string{"email": email, "provider": provider, "password": password})
@@ -115,4 +95,96 @@ func TestLinkGmailMailboxesAlongsideLegacyAccount(t *testing.T) {
 			t.Fatal("unrelated mailbox was affected by relinking")
 		}
 	}
+}
+
+func mailboxRequests(t *testing.T, s *auth.Service, h *Handler, owner string) func(string, string, string, string, string, int) *httptest.ResponseRecorder {
+	t.Helper()
+	ctx := t.Context()
+	session := auth.Random()
+	if err := s.Put(ctx, auth.Record{ID: auth.Hash(session), Kind: "session", Email: owner, Expires: time.Now().Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	request := func(method, path, address, id, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.AddCookie(&http.Cookie{Name: sessionCookie, Value: session})
+		r.Header.Set("Origin", s.Config.BaseURL)
+		r.Header.Set("X-Mail-Owner", owner)
+		r.Header.Set("X-Mail-Account", address)
+		r.Header.Set("X-Mail-Mailbox", id)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s got %d, want %d: %s", method, path, w.Code, status, w.Body)
+		}
+		return w
+	}
+	return request
+}
+
+func TestFirstICloudLinkUsesPrimaryMCPScope(t *testing.T) {
+	s := testService(t)
+	h := New(s)
+	const owner = "first-icloud@olegpustovit.com"
+	const primary = "primary@icloud.example"
+	const additional = "secondary@icloud.example"
+	const gmail = "gmail@workspace.example"
+	h.ValidateMailbox = func(context.Context, string, mailprovider.Provider, string, string) error { return nil }
+	request := mailboxRequests(t, s, h, owner)
+	link := func(email, provider, current, generation string) auth.Mailbox {
+		t.Helper()
+		input, err := json.Marshal(map[string]string{"email": email, "provider": provider, "password": "syntheticfixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request(http.MethodPost, "/api/accounts", current, generation, string(input), 204)
+		mailbox, err := s.Mailbox(t.Context(), owner, email)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mailbox
+	}
+	assertMCP := func(want string) {
+		t.Helper()
+		provider, address, _, err := s.MailboxCredentials(t.Context(), owner)
+		if want == "" {
+			if err == nil {
+				t.Fatal("MCP fell through to another mailbox")
+			}
+			return
+		}
+		if err != nil || provider != mailprovider.ICloud || address != want {
+			t.Fatalf("MCP did not resolve the primary iCloud mailbox: %v", err)
+		}
+	}
+	assertScoped := func(box auth.Mailbox) {
+		t.Helper()
+		if box.Scope == owner || box.ID == "" || auth.MailboxOwner(box.Scope) != owner {
+			t.Fatal("expected a separate browser mailbox scope")
+		}
+	}
+	assertScoped(link(gmail, "gmail", "", ""))
+	assertMCP("")
+	box := link(primary, "icloud", "", "")
+	if box.Scope != owner || box.ID == "" {
+		t.Fatal("first iCloud link did not preserve the MCP scope with a browser generation")
+	}
+	assertMCP(primary)
+	if replacement := link(primary, "icloud", primary, box.ID); replacement.ID != box.ID {
+		t.Fatal("replacing the primary password changed its browser generation")
+	}
+	extra := link(additional, "icloud", "", "")
+	assertScoped(extra)
+	assertMCP(primary)
+	request(http.MethodDelete, "/api/accounts", primary, box.ID, "", 204)
+	assertMCP("")
+	request(http.MethodDelete, "/api/accounts", additional, extra.ID, "", 204)
+	relinked := link(primary, "icloud", "", "")
+	if relinked.Scope != owner || relinked.ID == "" || relinked.ID == box.ID {
+		t.Fatal("reattaching the primary mailbox did not issue a fresh browser generation")
+	}
+	request(http.MethodDelete, "/api/accounts", primary, box.ID, "", 404)
+	assertMCP(primary)
 }

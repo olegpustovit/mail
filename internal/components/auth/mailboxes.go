@@ -11,6 +11,7 @@ import (
 )
 
 var ErrMailboxNotFound = errors.New("mailbox not found")
+var ErrPrimaryAccountExists = errors.New("primary iCloud account is already linked")
 var ErrMailboxProvider = errors.New("mailbox is already linked with a different provider")
 
 type Mailbox struct {
@@ -33,13 +34,13 @@ func MailboxID(scope string) string {
 	return id
 }
 
-const mailboxesQuery = `SELECT icloud_email AS address, 'icloud' AS provider, email AS scope, 0 AS priority
+const mailboxesQuery = `SELECT icloud_email AS address, 'icloud' AS provider, email AS scope, mailbox_id, 0 AS priority
 	FROM accounts WHERE email = $1 AND secret IS NOT NULL AND length(secret) > 0
 	UNION ALL
-	SELECT address, provider, scope, 1 FROM linked_mailboxes WHERE owner = $1`
+	SELECT address, provider, scope, '', 1 FROM linked_mailboxes WHERE owner = $1`
 
 func (s *Service) Mailboxes(ctx context.Context, owner string) ([]Mailbox, error) {
-	rows, err := s.pool.Query(ctx, "SELECT address, provider, scope FROM ("+mailboxesQuery+") boxes ORDER BY priority, address", owner)
+	rows, err := s.pool.Query(ctx, "SELECT address, provider, scope, mailbox_id FROM ("+mailboxesQuery+") boxes ORDER BY priority, address", owner)
 	if err != nil {
 		return nil, err
 	}
@@ -47,10 +48,12 @@ func (s *Service) Mailboxes(ctx context.Context, owner string) ([]Mailbox, error
 	boxes := []Mailbox{}
 	for rows.Next() {
 		var box Mailbox
-		if err := rows.Scan(&box.Address, &box.Provider, &box.Scope); err != nil {
+		if err := rows.Scan(&box.Address, &box.Provider, &box.Scope, &box.ID); err != nil {
 			return nil, err
 		}
-		box.ID = MailboxID(box.Scope)
+		if box.Scope != owner {
+			box.ID = MailboxID(box.Scope)
+		}
 		boxes = append(boxes, box)
 	}
 	return boxes, rows.Err()
@@ -58,11 +61,13 @@ func (s *Service) Mailboxes(ctx context.Context, owner string) ([]Mailbox, error
 
 func (s *Service) Mailbox(ctx context.Context, owner, address string) (Mailbox, error) {
 	var box Mailbox
-	err := s.pool.QueryRow(ctx, "SELECT address, provider, scope FROM ("+mailboxesQuery+") boxes WHERE address = $2 ORDER BY priority LIMIT 1", owner, address).Scan(&box.Address, &box.Provider, &box.Scope)
+	err := s.pool.QueryRow(ctx, "SELECT address, provider, scope, mailbox_id FROM ("+mailboxesQuery+") boxes WHERE address = $2 ORDER BY priority LIMIT 1", owner, address).Scan(&box.Address, &box.Provider, &box.Scope, &box.ID)
 	if errors.Is(err, pg.ErrNoRows) {
 		err = ErrMailboxNotFound
 	}
-	box.ID = MailboxID(box.Scope)
+	if box.Scope != owner {
+		box.ID = MailboxID(box.Scope)
+	}
 	return box, err
 }
 
@@ -89,7 +94,10 @@ func (s *Service) SaveMailbox(ctx context.Context, owner, address string, provid
 
 func (s *Service) DeleteMailbox(ctx context.Context, owner string, box Mailbox) error {
 	if box.Scope == owner {
-		_, err := s.pool.Exec(ctx, "DELETE FROM accounts WHERE email = $1 AND icloud_email = $2", owner, box.Address)
+		result, err := s.pool.Exec(ctx, "DELETE FROM accounts WHERE email = $1 AND icloud_email = $2 AND mailbox_id = $3", owner, box.Address, box.ID)
+		if err == nil && result.RowsAffected() == 0 {
+			return ErrMailboxNotFound
+		}
 		return err
 	}
 	_, err := s.pool.Exec(ctx, "DELETE FROM linked_mailboxes WHERE owner = $1 AND scope = $2", owner, box.Scope)

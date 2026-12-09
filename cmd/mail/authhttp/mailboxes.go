@@ -102,9 +102,11 @@ func (h *Handler) linkMailbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var scope string
+	hasICloud := false
 	expectedAddress := r.Header.Get("X-Mail-Account")
 	expectedID := r.Header.Get("X-Mail-Mailbox")
 	for _, box := range boxes {
+		hasICloud = hasICloud || box.Provider == mailprovider.ICloud
 		if !strings.EqualFold(input.Email, box.Address) {
 			continue
 		}
@@ -125,6 +127,10 @@ func (h *Handler) linkMailbox(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, "mailbox_not_found")
 		return
 	}
+	createPrimary := scope == "" && input.Provider == mailprovider.ICloud && !hasICloud
+	if createPrimary {
+		scope = owner
+	}
 	if err := h.validateMailbox(r.Context(), scope, input.Provider, input.Email, input.Password); err != nil {
 		if input.Provider == mailprovider.Gmail {
 			fail(w, 400, "gmail_login_failed_check_app_password")
@@ -133,10 +139,17 @@ func (h *Handler) linkMailbox(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if scope == owner {
+	switch {
+	case createPrimary:
+		err = h.s.CreatePrimaryAccount(r.Context(), owner, input.Email, input.Password)
+	case scope == owner:
 		err = h.s.SaveAccount(r.Context(), owner, input.Email, input.Password)
-	} else {
+	default:
 		scope, err = h.s.SaveMailbox(r.Context(), owner, input.Email, input.Provider, input.Password)
+	}
+	if errors.Is(err, auth.ErrPrimaryAccountExists) {
+		fail(w, 409, "mailbox_already_linked")
+		return
 	}
 	if errors.Is(err, auth.ErrMailboxProvider) {
 		fail(w, 409, "mailbox_already_linked_to_another_provider")
@@ -173,6 +186,10 @@ func (h *Handler) unlinkMailbox(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		err = h.s.DeleteMailbox(r.Context(), owner, box)
+	}
+	if errors.Is(err, auth.ErrMailboxNotFound) {
+		fail(w, 404, "mailbox_not_found")
+		return
 	}
 	if err != nil {
 		fail(w, 500, "account_update_failed")

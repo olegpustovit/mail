@@ -35,6 +35,7 @@ CREATE INDEX IF NOT EXISTS auth_expires ON auth (expires);
 CREATE INDEX IF NOT EXISTS auth_email_kind ON auth (email, kind);
 CREATE INDEX IF NOT EXISTS auth_family ON auth (family) WHERE family <> '';
 CREATE TABLE IF NOT EXISTS accounts (email text PRIMARY KEY, icloud_email text NOT NULL DEFAULT '', secret bytea);
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS mailbox_id text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS linked_mailboxes (
 	owner text NOT NULL, address text NOT NULL, provider text NOT NULL CHECK (provider IN ('icloud', 'gmail')),
 	scope text NOT NULL UNIQUE, secret bytea NOT NULL, PRIMARY KEY (owner, address));
@@ -205,13 +206,33 @@ func (s *Service) Account(ctx context.Context, email string) (Account, error) {
 	return a, e
 }
 func (s *Service) SaveAccount(ctx context.Context, email, icloud, password string) error {
+	return s.saveAccount(ctx, email, icloud, password, false)
+}
+
+// CreatePrimaryAccount gives a first iCloud link the original MCP scope and
+// a browser generation that changes if the same address is unlinked and re-added.
+func (s *Service) CreatePrimaryAccount(ctx context.Context, email, icloud, password string) error {
+	return s.saveAccount(ctx, email, icloud, password, true)
+}
+
+func (s *Service) saveAccount(ctx context.Context, email, icloud, password string, createOnly bool) error {
 	nonce := make([]byte, s.cipher.NonceSize())
-	if _, e := rand.Read(nonce); e != nil {
-		return e
+	if _, err := rand.Read(nonce); err != nil {
+		return err
 	}
 	secret := s.cipher.Seal(nonce, nonce, []byte(password), []byte(email))
-	_, e := s.pool.Exec(ctx, "INSERT INTO accounts (email, icloud_email, secret) VALUES ($1,$2,$3) ON CONFLICT (email) DO UPDATE SET icloud_email=EXCLUDED.icloud_email, secret=EXCLUDED.secret", email, icloud, secret)
-	return e
+	if createOnly {
+		result, err := s.pool.Exec(ctx, "INSERT INTO accounts (email, icloud_email, secret, mailbox_id) VALUES ($1,$2,$3,$4) ON CONFLICT (email) DO NOTHING", email, icloud, secret, Random())
+		if err == nil && result.RowsAffected() == 0 {
+			return ErrPrimaryAccountExists
+		}
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO accounts (email, icloud_email, secret) VALUES ($1,$2,$3)
+		ON CONFLICT (email) DO UPDATE SET icloud_email=EXCLUDED.icloud_email, secret=EXCLUDED.secret,
+		mailbox_id=CASE WHEN accounts.mailbox_id <> '' AND accounts.icloud_email <> EXCLUDED.icloud_email
+			THEN $4 ELSE accounts.mailbox_id END`, email, icloud, secret, Random())
+	return err
 }
 func (s *Service) DeleteAccount(ctx context.Context, email string) error {
 	_, e := s.pool.Exec(ctx, "DELETE FROM accounts WHERE email=$1", email)
