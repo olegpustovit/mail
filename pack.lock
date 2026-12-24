@@ -8,59 +8,59 @@ version = '0.0.1'
 module = 'github.com/dietrichgebert/ponytail'
 direct = true
 kind = 'plugin'
-url = 'https://github.com/DietrichGebert/ponytail/tree/HEAD'
+url = 'https://github.com/dietrichgebert/ponytail/tree/09c434ab73ca43761c5d8b0c5d341926c2fba710'
 owner = 'dietrichgebert'
 repo = 'ponytail'
 commit = '09c434ab73ca43761c5d8b0c5d341926c2fba710'
 cache_key = '342c7d44e548f3e608f3b86db1633e3f6bc286a2189f986e9ee9324ce84e0dfb'
-content_hash = 'sha256-tree-v1:64ff6026eda2d5a0960d5809fab412a4cb016e14b7b2d158c55bb13cc16eb023'
+content_hash = 'sha256-tree-v2:64ff6026eda2d5a0960d5809fab412a4cb016e14b7b2d158c55bb13cc16eb023'
 
 [[packages]]
 module = 'github.com/olegpustovit/agent-configs/drafts/build-go-stack'
 direct = true
 kind = 'skill'
-url = 'https://github.com/olegpustovit/agent-configs/tree/dev/drafts/build-go-stack'
+url = 'https://github.com/olegpustovit/agent-configs/tree/5ace3e7a37d84481a4ad9ae5d85563a2525c2242/drafts/build-go-stack'
 owner = 'olegpustovit'
 repo = 'agent-configs'
 path = 'drafts/build-go-stack'
 commit = '5ace3e7a37d84481a4ad9ae5d85563a2525c2242'
 cache_key = '95a29e43df08e2c885b7055920693d845280e3283357232742104a0387643935'
-content_hash = 'sha256-tree-v1:d44e1d1557e63799e55657050b2f9efd6f38c4c90124755fb16bca2b3048acb3'
+content_hash = 'sha256-tree-v2:d44e1d1557e63799e55657050b2f9efd6f38c4c90124755fb16bca2b3048acb3'
 
 [[packages]]
 module = 'github.com/olegpustovit/agent-configs/mcps/playwright'
 direct = true
 kind = 'plugin'
-url = 'https://github.com/olegpustovit/agent-configs/tree/dev/mcps/playwright'
+url = 'https://github.com/olegpustovit/agent-configs/tree/5ace3e7a37d84481a4ad9ae5d85563a2525c2242/mcps/playwright'
 owner = 'olegpustovit'
 repo = 'agent-configs'
 path = 'mcps/playwright'
 commit = '5ace3e7a37d84481a4ad9ae5d85563a2525c2242'
 cache_key = '34a182c279db42196f4cb8109ba7b6462ac4c31a146abb7849d2e975d5d6ae8f'
-content_hash = 'sha256-tree-v1:70e653d2cf61f80e08667ad2a197973a9cb5bf058022b7091d6a1aeb2d84e0c9'
+content_hash = 'sha256-tree-v2:70e653d2cf61f80e08667ad2a197973a9cb5bf058022b7091d6a1aeb2d84e0c9'
 
 [[packages]]
-module = 'github.com/olegpustovit/aquifer/skills/aquifer-deploy'
+module = 'github.com/olegpustovit/aquifer/skills/aquifer'
 direct = true
 kind = 'skill'
-url = 'https://github.com/olegpustovit/aquifer/tree/dev/skills/aquifer-deploy'
+url = 'https://github.com/olegpustovit/aquifer/tree/dev/skills/aquifer'
 owner = 'olegpustovit'
 repo = 'aquifer'
-path = 'skills/aquifer-deploy'
-commit = 'aa9518b1ac77ac628f52b9a58fb97d4fd782fefe'
-cache_key = '82d802d4fc4d4bb46df6555b7dd634adaec119c46532b5bd322c561f5c01189a'
-content_hash = 'sha256-tree-v1:3aecd97bd091efd92160bf482354a1a8634f4e944f885ff962cb8fde2f5b8427'
+path = 'skills/aquifer'
+commit = '1bb3ded99306f5ecfa0830e9b3e00237e3c8b8d1'
+cache_key = '908cc8c56d451234da41d33ddc5e31edabd93aad6aee2635bbae131de0052d74'
+content_hash = 'sha256-tree-v2:5818297c465b293f9cb33308bc31b54de09527331b558ba5e3cb41eca6ddaf25'
 
 [[packages]]
 module = 'github.com/pbakaus/impeccable'
 direct = true
 kind = 'plugin'
-url = 'https://github.com/pbakaus/impeccable/tree/HEAD'
+url = 'https://github.com/pbakaus/impeccable/tree/7510e233b228864606888d252abacf5e7148bf87'
 owner = 'pbakaus'
 repo = 'impeccable'
 commit = '7510e233b228864606888d252abacf5e7148bf87'
 cache_key = 'fb5a857aa006bfa8f81b2e7f3df788c7541dbd5265c82bccff107e17451afd7a'
-content_hash = 'sha256-tree-v1:dea4716dbfa681275bcd387eae4b0fb16f8763aedef5afd4b031654bdaa86100'
+content_hash = 'sha256-tree-v2:65ce0c5d84983fe9493056605d0e028c5958c96e99a833b011220326047efe0a'
 
 [[mcp_servers]]
 name = 'playwright'

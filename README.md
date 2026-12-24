@@ -43,15 +43,20 @@ The old `users` collection (password hashes) is no longer read; it is not migrat
 
 Keep the encryption key backed up separately with your database backup. Replacing or losing it makes stored mailbox credentials unreadable. Secrets belong in private service environment files, never in Git.
 
-The production service runs on `oracle-vm` as the Aquifer app `mail`, behind the existing HTTPS reverse proxy. Its environment lives in the Aquifer vault (`ssh oracle-vm aq secret ls mail`). `scripts/deploy.sh` builds locally and runs `ssh oracle-vm aq deploy mail <binary>`.
+Docker builds the React assets and hosted Go binary. Publish port 4290 and supply the same `MAIL_*` variables. PostgreSQL is checked at startup.
 
-```sh
-ssh oracle-vm aq status mail
-curl https://mail.microapps.space/healthz
-curl https://mail.microapps.space/healthz/sync
-```
+## Deploy
 
-Docker builds the React assets and hosted Go binary. Publish port 4290 and supply the same `MAIL_*` variables. Health is available at `/healthz`; PostgreSQL is checked at startup.
+Deploys go through the Aquifer MCP server as app `mail`. Build with
+`make release-stage` (Linux arm64, glibc 2.35 or earlier), then follow
+Aquifer's `guide`. Never build on the VM.
+
+- Release folder `.release/`, with executable `mail-server` at its root.
+- Aquifer's live health path defaults to `/` on port 4290. App health is
+  `/healthz` and sync readiness is `/healthz/sync`.
+- Required secrets are `MAIL_POSTGRES_URI`, `MAIL_ENCRYPTION_KEY`,
+  `MAIL_ID_CLIENT_ID`, and `MAIL_ID_COOKIE_KEY`. The confidential production
+  registration also uses `MAIL_ID_CLIENT_SECRET`. Values stay in Aquifer.
 
 ## Mail synchronization and offline storage
 

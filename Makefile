@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev
 LDFLAGS := -ldflags "-s -w -X main.version=$(VERSION)"
 BINARY := mcp-icloud-email
 
-.PHONY: build web server test lint clean run vet access-check access-rehearsal identity-provider-check
+.PHONY: build web server release-stage test lint clean run vet access-check access-rehearsal identity-provider-check
 
 build:
 	CGO_ENABLED=0 go build $(LDFLAGS) -o $(BINARY) .
@@ -12,6 +12,12 @@ web:
 
 server: web
 	CGO_ENABLED=0 go build -o mail-server ./cmd/mail
+
+release-stage: web
+	rm -rf .release
+	mkdir -p .release
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-s -w -X main.version=$$(git rev-parse --short HEAD)" -o .release/mail-server ./cmd/mail
+	test -x .release/mail-server
 
 test:
 	go test -race ./...
