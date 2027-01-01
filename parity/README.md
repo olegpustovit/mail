@@ -90,12 +90,16 @@ Only one copy is tracked. The Go → Go → Go cutover control also passed.
   the former exercises rejection and the latter tests registration, removal and key persistence.
   Rule retry tests the owner's missing-job response, not five timed failures.
 * --cutover uses one DB, ID provider, IMAP state and keys across three processes.
-  The candidate reads Go credentials, session, token, body, preferences, push key,
-  move and encrypted job; undoes the move, rotates both credentials and tokens,
-  changes preferences and message flags, queues a job and signs in again. Go must
-  accept both sessions and the new grant, sync with the new passwords, read and cancel
-  the new job, load preferences and undo the candidate's MCP action. This mode checks
-  assertions, not a byte diff of intermediate worker timing.
+  Go writes the fixtures via public routes. The peer drops replies after accepting a
+  MOVE, a return MOVE and SMTP DATA. The candidate must recover both moves without
+  duplicates, cancel a queued message and restore the uncertain one without resending.
+  A rejected rename holds a real arrival rule pending; cancelling the rename lets the
+  worker mark that message read. The candidate wakes an indefinite snooze and leaves
+  a timed one for Go. Both handoffs check the push key and device, cached mail, and
+  undo of the other binary's MCP mark_read (204 once, then 409). Go must also accept
+  both sessions, the rotated credentials and grant, load preferences, and cancel the
+  candidate's queued message. Checks use assertions, not a diff of worker timing.
+  Allow about ten seconds for the normal rule retry.
 * go-probe.json is a single local run, not a threshold. --probe samples smaps_rollup
   one second after readiness, after syncing both accounts and after sequential requests;
   peak RSS is VmHWM. Each route gets 5 warmups and 100 measured new loopback TCP
@@ -158,10 +162,10 @@ what can change without a diff. The steps apply to responses, not server interna
 The fixture checks the paths above, not every input, error or protocol extension.
 There is no browser rendering, production proxy, public image success, push send,
 external ID provider or real provider behavior. The peer models the command subset
-used here, not general searches, localization, quota, CONDSTORE/QRESYNC, lost MOVE
-replies, disconnect recovery or TLS negative cases. Stdio calls only four tools
+used here, not general searches, localization, quota, CONDSTORE/QRESYNC, general
+disconnect recovery or TLS negative cases. Stdio calls only four tools
 (list_mailboxes, list_folders, get_email and send_email); all 15 run over HTTP.
 There is no long heartbeat/access-expiry run in the runner, timed exhausted rule
-retry, large history/backfill, full snooze lifecycle, crash injection, concurrent
+retry, large history/backfill, automatic timed snooze wakeup, process crash injection, concurrent
 load, leak soak or production-data migration. A Go-only control does not validate
 candidate interoperability; run both the diff and --cutover with the actual candidate.

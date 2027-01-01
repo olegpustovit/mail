@@ -332,6 +332,9 @@ class Imap(Wire):
                 if verb == "MOVE":
                     self.send(f"* {list(folder).index(uid) + 1} EXPUNGE")
                     del folder[uid]
+                    if self.server.lose_move_reply == (user, uid):
+                        self.server.lose_move_reply = None
+                        return  # MOVE succeeded, but the client never received COPYUID or OK.
             elif verb == "EXPUNGE":
                 for uid, (_, flags) in list(folder.items()):
                     if r"\Deleted" in flags and (not arg or in_set(uid, arg)):
@@ -406,6 +409,9 @@ class Smtp(Wire):
                         "body": msg.get_body().get_content().strip(),
                     }
                 )
+                if self.server.lose_data_reply:
+                    self.server.lose_data_reply = False
+                    return  # The server accepted DATA; the sender cannot assume it failed.
                 self.send("250 queued")
             elif cmd in (b"MAIL", b"RCPT"):
                 if cmd == b"RCPT":
@@ -484,4 +490,6 @@ def peers(directory):
         identity.policy, identity.codes, identity.key = "allow", {}, key
         identity.n = b64(bytes.fromhex(openssl("rsa", "-in", key, "-noout", "-modulus").decode().split("=")[1]))
         imap.accounts, imap.passwords, imap.idling, smtp.receipts = {}, {}, {}, []
+        imap.lose_move_reply = None
+        smtp.lose_data_reply = False
         yield identity, imap, smtp

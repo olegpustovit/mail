@@ -569,15 +569,19 @@ def mail(a):
     return key
 
 
-def push(a):
-    key = a.http("GET " + MAIL + "push")["publicKey"]
+def register_device(a):
     device_key = openssl("ecparam", "-name", "prime256v1", "-genkey", "-noout")
     pub = openssl("pkey", "-pubout", "-outform", "DER", data=device_key)[-65:]
     sub = {
         "endpoint": "https://push.example.test/device",
         "keys": {"auth": b64(os.urandom(16)), "p256dh": b64(pub)},
     }
-    device = a.http("POST " + MAIL + "push", {"name": "Lab", "zone": "UTC", "subscription": sub}, 201)
+    return a.http("POST " + MAIL + "push", {"name": "Lab", "zone": "UTC", "subscription": sub}, 201)
+
+
+def push(a):
+    key = a.http("GET " + MAIL + "push")["publicKey"]
+    device = register_device(a)
     assert a.http("GET " + MAIL + "push") == {"publicKey": key, "devices": [device]}
     a.http("DELETE " + MAIL + "push/" + device["id"], status=204)
     return key
@@ -606,12 +610,7 @@ def mcp(a):
     )
     assert bad.get("error") or bad["result"]["isError"]
     call("mark_read", email_id="1", read=True)
-    changes = a.http("GET " + MAIL + "activity")
-    change = next(c for c in changes if c["entity"] == "msg" and c["message"]["id"] == "1")
-    assert change["before"]["unread"] and not change["message"]["unread"]
-    undo = "POST " + MAIL + "activity/" + str(change["syncId"]) + "/undo"
-    a.http(undo, {}, 204)
-    a.http(undo, {}, 409)
+    undo_read(a, 1)
     call("flag_email", email_id="1", flag="important", color="blue")
     call("create_folder", name="Temp")
     call("delete_folder", name="Temp")
@@ -721,6 +720,102 @@ def compose(a):
     a.lab.emit(smtp=receipts)
 
 
+def pause_work(a):
+    """Leave real Go operations in flight, without editing the database or the clock."""
+    h, mutate = a.http, "POST " + MAIL + "mutate"
+    a.select(a.boxes[1])
+    a.ready()
+    boxes = a.lab.imap.accounts[SECONDARY]
+    snooze = {"op": "snooze", "folder": "INBOX", "validity": 42}
+    until = (datetime.now(UTC) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    h(mutate, snooze | {"id": "1"}, 204)
+    h(mutate, snooze | {"id": "2", "until": until}, 204)
+    assert len(boxes["Snoozed"]) == 2
+
+    rule = {
+        "id": "on-arrival",
+        "field": "subject",
+        "match": "equals",
+        "value": "Arrival",
+        "action": "read",
+        "enabled": True,
+    }
+    h("PATCH " + MAIL + "preferences", {"rules": [rule]}, 204)
+    h(mutate, {"op": "createFolder", "folder": "Blocked"}, 204)
+    move = {
+        "op": "move",
+        "folder": "INBOX",
+        "id": "3",
+        "validity": 42,
+        "target": "Archive",
+        "transactionId": "lost-move",
+    }
+    # Lose the final acknowledgement in both directions: Go leaves 'waking' and 'moving' jobs.
+    h(mutate, move | {"id": "4", "target": "Trash", "transactionId": "lost-return"})
+    a.lab.imap.lose_move_reply = (SECONDARY, 1)
+    h(mutate, {"op": "undoMove", "folder": "Trash", "originalTransaction": "lost-return"}, 502)
+    assert a.lab.imap.lose_move_reply is None and not boxes["Trash"]
+    a.lab.imap.lose_move_reply = (SECONDARY, 3)
+    h(mutate, move, 502)
+    assert a.lab.imap.lose_move_reply is None and 3 not in boxes["INBOX"]
+    assert len(boxes["Archive"]) == 1
+    # A pending rename parks new rule jobs for ten seconds without consuming an attempt.
+    h(mutate, {"op": "renameFolder", "folder": "Blocked", "target": "Next", "transactionId": "pause"}, 502)
+    (rename,) = h("GET " + MAIL + "operations")
+    idle = eventually(lambda: a.lab.imap.idling.get(SECONDARY), "secondary IDLE")
+    uid = boxes["INBOX"].append(seed(SECONDARY, 5))
+    idle.send(f"* {len(boxes['INBOX'])} EXISTS")
+
+    def parked():
+        jobs = h("GET " + MAIL + "rules", record=False)["jobs"]
+        if jobs and jobs[0].get("error") == "Paused until folder rename recovery completes.":
+            return jobs[0]
+
+    job = eventually(parked, "Go pending rule")
+    assert job["state"] == "pending" and job["step"] == 0 and job["source"]["id"] == str(uid)
+    assert r"\Seen" not in boxes["INBOX"][uid][1]
+    a.select(a.boxes[0])
+    return move, until, rename["id"], job
+
+
+def resume_work(a, move, until, rename, job):
+    h, mutate = a.http, "POST " + MAIL + "mutate"
+    a.select(a.boxes[1])
+    boxes = a.lab.imap.accounts[SECONDARY]
+    (pending,) = h("GET " + MAIL + "rules")["jobs"]
+    for key in ("id", "state", "source", "step", "actions", "subject"):
+        assert pending[key] == job[key], key
+    h("POST " + MAIL + "operations/" + rename + "/cancel", {}, 204)
+    receipt = h(mutate, move)
+    assert receipt["txId"] == move["transactionId"] and h(mutate, move) == receipt
+    assert len(boxes["Archive"]) == 1 and 3 not in boxes["INBOX"]
+    h(mutate, {"op": "undoMove", "folder": "Archive", "originalTransaction": move["transactionId"]}, 204)
+    assert not boxes["Archive"]
+    h(mutate, {"op": "undoMove", "folder": "Trash", "originalTransaction": "lost-return"}, 204)
+    assert not boxes["Trash"] and len(boxes["INBOX"]) == 3
+    for _, flags in boxes["INBOX"].values():
+        assert not any(f.lower().startswith("$terminalmail_") for f in flags)
+    snoozed = {m["subject"]: m for m in h("GET " + MAIL + "sync/history")["messages"] if m.get("snoozed")}
+    assert set(snoozed) == {"Invoice", "Notice"}
+    assert "snoozeUntil" not in snoozed["Invoice"] and snoozed["Notice"]["snoozeUntil"] == until
+    h(mutate, {"op": "unsnooze", "folder": "Snoozed", "id": snoozed["Invoice"]["id"], "validity": 42}, 204)
+    assert len(boxes["Snoozed"]) == 1
+    eventually(lambda: not h("GET " + MAIL + "rules", record=False)["jobs"], "resumed rule", timeout=20)
+    assert r"\Seen" in boxes["INBOX"][int(job["source"]["id"])][1]
+    a.select(a.boxes[0])
+
+
+def undo_read(a, uid):
+    change = next(
+        c for c in a.http("GET " + MAIL + "activity") if c["entity"] == "msg" and c["message"]["id"] == str(uid)
+    )
+    assert change["before"]["unread"] and not change["message"]["unread"]
+    undo = "POST " + MAIL + "activity/" + str(change["syncId"]) + "/undo"
+    a.http(undo, {}, 204)
+    assert r"\Seen" not in a.lab.imap.accounts[PRIMARY]["INBOX"][uid][1]
+    a.http(undo, {}, 409)
+
+
 def cutover(lab, go, candidate):
     a, second = Browser(lab), Browser(lab)
     h = a.http
@@ -732,9 +827,13 @@ def cutover(lab, go, candidate):
         a.tool("list_mailboxes")
         h("PATCH " + MAIL + "preferences", {"theme": "dark"}, 204)
         key = h("GET " + MAIL + "push")["publicKey"]
+        device = register_device(a)
         h(message)
         cached = h(message)
+        a.tool("mark_read", email_id="4", read=True)
         job = queue(a, "go-write")
+        lab.smtp.lose_data_reply = True
+        uncertain = queue(a, "go-uncertain", 1)
         h(
             "POST " + MAIL + "mutate",
             {
@@ -746,17 +845,31 @@ def cutover(lab, go, candidate):
                 "transactionId": "before-cutover",
             },
         )
+        move, until, rename, rule_job = pause_work(a)
+
+        def unconfirmed():
+            jobs = h("GET " + MAIL + "outbox", record=False)
+            return any(j["id"] == uncertain and j["status"] == "uncertain" for j in jobs)
+
+        eventually(unconfirmed, "Go uncertain outbox")
+        assert [r["subject"] for r in lab.smtp.receipts] == ["go-uncertain"]
     with lab.server(candidate):
         assert h("GET /api/me")["mailboxes"] == a.boxes
         for box in reversed(a.boxes):
             a.select(box)
             a.ready()
         assert h("GET " + MAIL + "preferences")["theme"] == "dark"
-        assert h("GET " + MAIL + "push")["publicKey"] == key
+        assert h("GET " + MAIL + "push") == {"publicKey": key, "devices": [device]}
         assert h(message) == cached
+        undo_read(a, 4)
         assert a.tool("list_mailboxes")["count"] == 2
         a.refresh()
-        assert h("GET " + MAIL + "outbox")[0]["message"]["subject"] == "go-write"
+        jobs = {j["id"]: j for j in h("GET " + MAIL + "outbox")}
+        assert {k: j["status"] for k, j in jobs.items()} == {job: "pending", uncertain: "uncertain"}
+        assert jobs[job]["message"]["subject"] == "go-write"
+        resume_work(a, move, until, rename, rule_job)
+        restored = h("POST " + MAIL + "outbox/" + uncertain + "/restore", {})
+        assert restored["subject"] == "go-uncertain" and restored["body"] == MESSAGE["body"]
         assert h("DELETE " + MAIL + "outbox/" + job)["body"] == MESSAGE["body"]
         h(
             "POST " + MAIL + "mutate",
@@ -764,6 +877,8 @@ def cutover(lab, go, candidate):
             204,
         )
         assert len(lab.imap.accounts[PRIMARY]["INBOX"]) == 4
+        # Go hashes the cached body on restart. Do not rely on arrival prefetch winning this race.
+        assert h("GET " + MAIL + "message?folder=INBOX&id=2&validity=42")["unread"]
         # Rotated passwords make rollback fail if either credential wasn't actually rewritten.
         lab.imap.passwords = {addr: secrets.token_hex(8) for addr in [PRIMARY, SECONDARY]}
         h("PUT /api/account", {"email": PRIMARY, "password": lab.imap.passwords[PRIMARY]}, 204)
@@ -783,17 +898,30 @@ def cutover(lab, go, candidate):
         for box in reversed(a.boxes):
             a.select(box)
             a.ready()
-        assert h("GET " + MAIL + "push")["publicKey"] == key
+        assert h("GET " + MAIL + "push") == {"publicKey": key, "devices": [device]}
+        h("DELETE " + MAIL + "push/" + device["id"], status=204)
+        assert [r["subject"] for r in lab.smtp.receipts] == ["go-uncertain"]
+        a.select(a.boxes[1])
+        (remaining,) = [m for m in h("GET " + MAIL + "sync/history")["messages"] if m.get("snoozed")]
+        assert remaining["subject"] == "Notice" and remaining["snoozeUntil"] == until
+        h(
+            "POST " + MAIL + "mutate",
+            {"op": "unsnooze", "folder": "Snoozed", "id": remaining["id"], "validity": 42},
+            204,
+        )
+        boxes = lab.imap.accounts[SECONDARY]
+        assert not boxes["Snoozed"] and not boxes["Archive"] and not boxes["Trash"]
+        expected = sorted(seed(SECONDARY, i)[0] for i in range(1, 6))
+        assert sorted(raw for raw, _ in boxes["INBOX"].values()) == expected
+        assert not h("GET " + MAIL + "rules")["jobs"]
+        a.select(a.boxes[0])
         assert h("GET " + MAIL + "preferences")["theme"] == "light"
-        assert h("GET " + MAIL + "outbox")[0]["message"]["subject"] == "candidate-write"
+        (queued,) = h("GET " + MAIL + "outbox")
+        assert queued["id"] == job and queued["message"]["subject"] == "candidate-write"
         assert h("DELETE " + MAIL + "outbox/" + job)["body"] == MESSAGE["body"]
         assert a.tool("list_mailboxes")["count"] == 2
         a.refresh()
-        change = next(
-            c for c in h("GET " + MAIL + "activity") if c["entity"] == "msg" and c["message"]["id"] == "2"
-        )
-        h("POST " + MAIL + "activity/" + str(change["syncId"]) + "/undo", {}, 204)
-        assert r"\Seen" not in lab.imap.accounts[PRIMARY]["INBOX"][2][1]
+        undo_read(a, 2)
     output(cutover="go -> candidate -> go OK")
 
 
