@@ -119,7 +119,7 @@ pub struct RemoteImage {
 }
 
 const MAX_HTML: usize = 20 << 20;
-const MAX_NODES: usize = 50_000;
+const MAX_NODES: usize = 500_000;
 
 fn escape(out: &mut String, text: &str) {
     for c in text.chars() {
