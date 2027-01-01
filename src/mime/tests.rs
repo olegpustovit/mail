@@ -192,3 +192,37 @@ fn envelope_without_multipart_body() {
     assert_eq!(message.subject, "Hello");
     assert_eq!(message.from, "Mira <m@test>");
 }
+
+#[test]
+fn go_aliases_and_legacy_encoded_words() {
+    let cases = include_str!("go-aliases.txt").lines();
+    let mut count = 0;
+    for (line, case) in include_str!("aliases.txt").lines().zip(cases) {
+        let (input, expected) = case.split_once(' ').unwrap();
+        let data = data_encoding::HEXLOWER.decode(input.as_bytes()).unwrap();
+        let expected = data_encoding::HEXLOWER.decode(expected.as_bytes()).unwrap();
+        for label in line.split_ascii_whitespace().skip(1) {
+            let mut raw=format!("Subject: =?{label}?B?{}?=\r\nContent-Type: text/plain; charset=\"{label}\"\r\n\r\n",BASE64.encode(&data)).into_bytes();
+            raw.extend(&data);
+            let m = parse(&raw).unwrap();
+            assert_eq!(m.body_plain.as_bytes(), expected, "{label} body");
+            assert_eq!(m.subject.as_bytes(), expected, "{label} subject");
+            count += 1;
+        }
+    }
+    assert_eq!(count, 370);
+    let raw=b"From: =?ibm850?Q?Caf=82=2C_Jane?= <jane@test>\r\nSubject: =?IBM037?B?wcLD?=\r\nMessage-ID: (note) <a@test>\r\nIn-Reply-To: <root@test> (note) <b@test> invalid\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"=?ibm850?Q?Caf=82.bin?=\"\r\n\r\nabc";
+    let m = parse(raw).unwrap();
+    assert_eq!(m.from, "Café, Jane <jane@test>");
+    assert_eq!(m.subject, "ABC");
+    assert_eq!(m.message_id, "a@test");
+    assert_eq!(m.references, ["root@test", "b@test"]);
+    assert_eq!(m.attachments[0].filename, "Café.bin");
+}
+
+#[test]
+fn partial_base64_and_malformed_full_message() {
+    let header = b"Content-Transfer-Encoding: base64\r\n\r\n";
+    assert_eq!(sync_snippet(header, b"SGVsbG8"), "Hel");
+    assert!(parse(&[&header[..], b"SGVsbG8"].concat()).is_err());
+}

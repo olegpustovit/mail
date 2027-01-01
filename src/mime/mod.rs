@@ -1,14 +1,15 @@
 //! MIME shared by IMAP, drafts and SMTP. Run full-message work on rt::blocking.
 use std::{collections::HashMap, fmt};
 
+mod charset;
 mod encode;
 mod html;
 pub use html::{Content, RemoteImage, message_content};
 pub mod remote;
-use charset::Charset;
+use charset::{decode_text, normalize_words};
 pub use data_encoding::{BASE64, BASE64_NOPAD};
 pub use encode::{MAX_ATTACHMENTS, encode, encoded_word, uuid, validate_attachments};
-use mailparse::{DispositionType, MailAddr, MailHeader, MailHeaderMap, body::Body};
+use mailparse::{DispositionType, MailAddr, MailHeader, MailHeaderMap};
 
 pub const MAX_MESSAGE_SIZE: usize = 20 << 20;
 const MAX_HEADERS: usize = 1 << 20;
@@ -91,8 +92,9 @@ pub fn decode_header(value: &str) -> String {
     if !value.contains("=?") || value.len() > MAX_HEADERS {
         return value.to_owned();
     }
+    let value = normalize_words(value);
     mailparse::parse_header(format!("X: {value}").as_bytes())
-        .map_or_else(|_| value.to_owned(), |(h, _)| h.get_value())
+        .map_or_else(|_| value.into_owned(), |(h, _)| h.get_value())
 }
 
 pub fn date_offset(value: &str) -> i32 {
@@ -136,7 +138,7 @@ pub fn parse_address(value: &str) -> Result<Address, Error> {
     if value.len() > 4096 || value.chars().any(char::is_control) {
         return Err(Error::Address);
     }
-    let raw = format!("To: {value}");
+    let raw = format!("To: {}", normalize_words(value));
     let (h, _) = mailparse::parse_header(raw.as_bytes()).map_err(|_| Error::Address)?;
     let a = mailparse::addrparse_header(&h)
         .ok()
@@ -168,11 +170,26 @@ pub fn parse_address(value: &str) -> Result<Address, Error> {
     Ok(Address { name, address })
 }
 
+fn raw_header(h: &[MailHeader<'_>], key: &str) -> Option<String> {
+    let raw = h.get_first_header(key)?.get_value_raw();
+    Some(
+        String::from_utf8_lossy(raw)
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
 fn addresses(headers: &[MailHeader<'_>], key: &str) -> Vec<String> {
     let mut result = Vec::new();
-    let Some(list) = headers
-        .get_first_header(key)
-        .and_then(|h| mailparse::addrparse_header(h).ok())
+    let Some(header) = raw_header(headers, key) else {
+        return result;
+    };
+    let raw = format!("X: {}", normalize_words(&header));
+    let Some(list) = mailparse::parse_header(raw.as_bytes())
+        .ok()
+        .and_then(|(h, _)| mailparse::addrparse_header(&h).ok())
     else {
         return result;
     };
@@ -204,10 +221,9 @@ pub fn sync_headers(raw: &[u8]) -> SyncHeaders {
     let Ok((h, _)) = headers(raw) else {
         return SyncHeaders::default();
     };
-    let value = |key| h.get_first_value(key).unwrap_or_default();
+    let value = |key| raw_header(&h, key).unwrap_or_default();
     SyncHeaders {
-        references: h
-            .get_first_value("References")
+        references: raw_header(&h, "References")
             .filter(|s| !s.is_empty())
             .map(|s| {
                 s.split_whitespace()
@@ -225,26 +241,6 @@ pub fn sync_headers(raw: &[u8]) -> SyncHeaders {
     }
 }
 
-fn decode_text(label: &str, data: Vec<u8>) -> Result<Vec<u8>, Error> {
-    let label = label.to_ascii_lowercase();
-    let label = match label.as_str() {
-        "utf-8" | "us-ascii" | "utf8" | "x-utf_8j" => return Ok(data),
-        "iso-8859-1" | "iso8859-1" | "ansi_x3.110-1983" | "latin1" => {
-            return Ok(charset::decode_latin1(&data).into_owned().into_bytes());
-        }
-        "utf-16" if !data.starts_with(&[0xff, 0xfe]) => "utf-16be",
-        "utf-7" => return Err(Error::Charset(label)),
-        other => other,
-    };
-    let codec = Charset::for_label_no_replacement(label.as_bytes())
-        .ok_or_else(|| Error::Charset(label.to_owned()))?;
-    Ok(codec
-        .decode_with_bom_removal(&data)
-        .0
-        .into_owned()
-        .into_bytes())
-}
-
 struct Reader {
     message: Message,
     parts: usize,
@@ -258,8 +254,7 @@ impl Reader {
         if depth > MAX_DEPTH || self.parts > MAX_PARTS {
             return Err(Error::TooComplex);
         }
-        let ty = h
-            .get_first_value("Content-Type")
+        let ty = raw_header(h, "Content-Type")
             .map(|v| mailparse::parse_content_type(&v))
             .unwrap_or_default();
         let kind = &ty.mimetype;
@@ -271,9 +266,8 @@ impl Reader {
                 .ok_or(Error::Malformed)?;
             return self.multipart(body, format!("--{boundary}").as_bytes(), depth);
         }
-        let disp = h
-            .get_first_value("Content-Disposition")
-            .map(|v| mailparse::parse_content_disposition(&v));
+        let disp =
+            raw_header(h, "Content-Disposition").map(|v| mailparse::parse_content_disposition(&v));
         let text = kind.starts_with("text/");
         let inline = match disp.as_ref().map(|d| &d.disposition) {
             Some(DispositionType::Inline) => true,
@@ -283,23 +277,30 @@ impl Reader {
         if self.partial && (self.got_plain || !inline || !text) {
             return Ok(());
         }
-        let encoding = h
-            .get_first_value("Content-Transfer-Encoding")
-            .map(|s| s.to_ascii_lowercase());
+        let encoding = raw_header(h, "Content-Transfer-Encoding").map(|s| s.to_ascii_lowercase());
         let mut data = match encoding.as_deref().unwrap_or("") {
             "" | "7bit" | "8bit" | "binary" => body.to_vec(),
-            "base64" | "quoted-printable" => match Body::new(body, &ty, &encoding) {
-                Body::Base64(b) | Body::QuotedPrintable(b) => {
-                    b.get_decoded().map_err(|_| Error::Malformed)?
+            "base64" => {
+                let mut encoded = body
+                    .iter()
+                    .copied()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .collect::<Vec<_>>();
+                if self.partial {
+                    encoded.truncate(encoded.len() / 4 * 4);
                 }
-                _ => return Err(Error::Malformed),
-            },
+                BASE64.decode(&encoded).map_err(|_| Error::Malformed)?
+            }
+            "quoted-printable" => {
+                quoted_printable::decode(body, quoted_printable::ParseMode::Robust)
+                    .map_err(|_| Error::Malformed)?
+            }
             other => return Err(Error::Encoding(other.to_owned())),
         };
         if text {
             data = decode_text(&ty.charset, data)?;
         }
-        let id = h.get_first_value("Content-ID").unwrap_or_default();
+        let id = raw_header(h, "Content-ID").unwrap_or_default();
         let id = id.trim_matches(['<', '>']);
         let message = &mut self.message;
         if !id.is_empty() && (!inline || kind.starts_with("image/")) {
@@ -369,23 +370,57 @@ impl Reader {
     }
 }
 
+fn message_ids(value: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        if let Some(comment) = rest.strip_prefix('(')
+            && let Some((_, tail)) = comment.split_once(')')
+        {
+            rest = tail.trim_start();
+            continue;
+        }
+        let Some((id, tail)) = rest.strip_prefix('<').and_then(|v| v.split_once('>')) else {
+            break;
+        };
+        let Some((local, domain)) = id.split_once('@') else {
+            break;
+        };
+        let atom = |s: &str| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| c.is_ascii_control() || " ()[];@\\,<>\":".contains(c))
+        };
+        if !atom(local)
+            || !(atom(domain)
+                || (domain.starts_with('[')
+                    && domain.ends_with(']')
+                    && !domain.chars().any(char::is_control)))
+        {
+            break;
+        }
+        ids.push(id.to_owned());
+        rest = tail.trim_start();
+    }
+    ids
+}
+
 fn envelope(h: &[MailHeader<'_>]) -> Message {
-    let value = |key| h.get_first_value(key).unwrap_or_default();
+    let value = |key| raw_header(h, key).unwrap_or_default();
     Message {
-        subject: value("Subject"),
+        subject: decode_header(&value("Subject")),
         date: parse_date(&value("Date")),
         date_offset: date_offset(&value("Date")),
         from: addresses(h, "From").into_iter().next().unwrap_or_default(),
         to: addresses(h, "To"),
         cc: addresses(h, "Cc"),
         bcc: addresses(h, "Bcc"),
-        message_id: mailparse::msgidparse(&value("Message-ID"))
-            .ok()
-            .and_then(|v| v.first().cloned())
+        message_id: message_ids(&value("Message-ID"))
+            .into_iter()
+            .next()
             .unwrap_or_default(),
-        references: mailparse::msgidparse(&value("In-Reply-To"))
-            .map(|v| v.to_vec())
-            .unwrap_or_default(),
+        references: message_ids(&value("In-Reply-To")),
         ..Message::default()
     }
 }
