@@ -1,0 +1,41 @@
+<p>Hello &amp; <b>world</b></p>	Hello & world\n\n	<p>Hello &amp; <b>world</b></p>	0
+<main><article id='news'><h1>Title</h1><a href='https://example.com?a=b&amp;c=d' title='hello'>Link</a></article></main>	TitleLink	<article id="news"><h1>Title</h1><a href="https://example.com?a=b&amp;c=d" rel="nofollow noreferrer noopener" target="_blank" title="hello">Link</a></article>	0
+<script>bad()</script><p onclick="bad()">Safe</p><a href="javascript:bad()">Bad URL</a><img src="https://tracker.example/1">	Safe\n\nBad URL	<p>Safe</p>Bad URL<img data-remote-id="0"/>	0	https://tracker.example/1
+<a href="https://example.test/a?utm_x=1&amp;q=2&amp;a=X+b&amp;fbclid=1">go</a><img src="https://img.example/banner?mc_eid=a&amp;token=keep"><img width=1 src="https://img.example/pixel">	go	<a href="https://example.test/a?a=X+b&amp;q=2" rel="nofollow noreferrer noopener" target="_blank">go</a><img data-remote-id="0"/>	1	https://img.example/banner?token=keep
+<img src='cid:missing' onerror=alert(1)><img src='http://127.0.0.1/a'><img srcset='http://bad/a 2x' src='data:image/png;base64,abc'>		<img/><img/>	0
+<img src='cid:active' alt='hi'><img width=0 src='x'><img src='//img.example/ok'><img src='https://img.example/ok'>		<img alt="hi"/><img/><img data-remote-id="0"/>	1	https://img.example/ok
+<svg><script>alert(1)</script><a xlink:href="javascript:evil()">SVG</a><circle fill="url(#x)"/></svg>	SVG	SVG	0
+<math><mtext><table><mglyph><style><!--</style><img title="--><img src=1 onerror=alert(1)>"></table></mtext></math>		<table></table>	0
+<math><mtext><table><mglyph><style><![CDATA[</style><img title="]]><img src=x onerror=alert(1)>">		<table></table>	0
+<svg><p><style><img src=x onerror=alert(1)></style></p></svg>	\n\n	<p></p>	0
+<noscript><p title="</noscript><img src=x onerror=alert(1)>">">ok</p>	">">ok\n\n	<img/>&#34;&gt;&#34;&gt;ok<p></p>	0
+<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)></style>			0
+<p><b><i>x</b>y</i>z<table><td>foo<tr><td>bar</table>	xyzfoobar	<p><b><i>x</i></b><i>y</i>z<table><tbody><tr><td>foo</td></tr><tr><td>bar</td></tr></tbody></table></p>	0
+<p>one<p>two<ul><li>x<li>y</ul><b>open	onetwoxyopen	<p>one</p><p>two</p><ul><li>x</li><li>y</li></ul><b>open</b>	0
+<table><div>outside</div><tr><th>name<td>cell</table>tail	outsidenamecelltail	<div>outside</div><table><tbody><tr><th>name</th><td>cell</td></tr></tbody></table>tail	0
+<iframe srcdoc="&lt;script&gt;bad()&lt;/script&gt;">bad</iframe>ok<object>hide</object><embed src=x>	ok	ok	0
+<style>@import 'https://bad/';.hidden{background:url(javascript:bad())}</style><div class='c' style='position:fixed; background-image:url(https://tracker)'>safe</div>	safe	<div>safe</div>	0
+<span style='width:expression(alert(1))' id='a' dir='rtl' lang='uk-UA' title='A B'>text</span>	text	<span id="a" dir="rtl" lang="uk-UA" title="A B">text</span>	0
+<a href='java&#x09;script:evil()'>tab</a><a href='&#106;avascript&colon;alert(1)'>entity</a><a href='JaVaScRiPt:alert(1)' title='safe'>case</a>	tabentitycase	tabentity<a title="safe">case</a>	0
+<a href='mailto:a@example.com'>email</a> <a href='cid:logo@test'>cid</a> <a href='ftp://example.com'>ftp</a> <a href='data:text/html;base64,abc'>no</a>	email cid ftp no	<a href="mailto:a@example.com" rel="nofollow noreferrer">email</a> <a href="cid:logo@test" rel="nofollow noreferrer">cid</a> ftp no	0
+<a href='/local?q=ok'>root</a><a href='#frag'>jump</a><a href='//example.com/x'>net</a><a href=' relative '>relative</a>	rootjumpnetrelative	<a href="/local?q=ok" rel="nofollow noreferrer">root</a><a href="#frag" rel="nofollow noreferrer">jump</a><a href="//example.com/x" rel="nofollow noreferrer noopener" target="_blank">net</a><a href="relative" rel="nofollow noreferrer">relative</a>	0
+<a href='HTTPS://EXAMPLE.COM/a'>caps</a><a href='https://x/a b'>space</a><a href='https://x/%ZZ'>bad</a>	capsspacebad	<a href="https://EXAMPLE.COM/a" rel="nofollow noreferrer noopener" target="_blank">caps</a>spacebad	0
+<a href='https://example.com/?x=1&amp;y=2' target='_self' rel='opener'>target</a>	target	<a href="https://example.com/?x=1&amp;y=2" rel="nofollow noreferrer noopener" target="_blank">target</a>	0
+<p>&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot; &#x27; &#x1F600; &copy; &nbsp; &notit;</p>	<script>alert(1)</script> & " ' 😀 ©   ¬it;\n\n	<p>&lt;script&gt;alert(1)&lt;/script&gt; &amp; &#34; &#39; 😀 ©   ¬it;</p>	0
+<p>before<!--<script>bad()</script>-->after</p><textarea>&lt;img src=x onerror=1&gt;</textarea>	beforeafter\n\n<img src=x onerror=1>	<p>beforeafter</p>&lt;img src=x onerror=1&gt;	0
+<!DOCTYPE html><html><head><title>hidden</title><link href='https://bad'></head><body onload=alert(1)>ok<br>tail<br/>more</body></html>	ok\ntail\nmore	ok<br/>tail<br/>more	0
+<details open><summary>Test</summary><time datetime='2026-03-01T10:00:00Z'>time</time><meter min=1 value='2.5'>2</meter><progress max='5'>ok</progress></details>	Testtime2ok	<details open=""><summary>Test</summary><time datetime="2026-03-01T10:00:00Z">time</time><meter min="1" value="2.5">2</meter><progress max="5">ok</progress></details>	0
+<figure><img align='top' alt='ok' width='50%' height='12' src='https://img.example/ok?utm_x=1'><figcaption>cap</figcaption></figure>	cap	<figure><img align="top" alt="ok" width="50%" height="12" data-remote-id="0"/><figcaption>cap</figcaption></figure>	0	https://img.example/ok
+<table width='50%' summary='hello'><col span=1><thead align=center><tr><th scope=col>H</th></tr></thead><tbody><tr><td colspan=2 nowrap valign=top>V</td></tr></tbody></table>	HV	<table width="50%" summary="hello"><colgroup><col span="1"/></colgroup><thead align="center"><tr><th scope="col">H</th></tr></thead><tbody><tr><td colspan="2" nowrap="" valign="top">V</td></tr></tbody></table>	0
+<a>empty</a><area><img><map>map</map><bdo>bdo</bdo><progress>zero</progress><meter>1</meter>	emptymapbdozero1	emptymapbdozero1	0
+<map name='x'><area shape=rect coords='0,1,2,3' rel='tag' href='https://site.test/a'></map><img usemap='#x' src='https://images.test/a'>		<map name="x"><area shape="rect" coords="0,1,2,3" rel="tag nofollow noreferrer" href="https://site.test/a"/></map><img usemap="#x" data-remote-id="0"/>	0	https://images.test/a
+<blockquote cite='https://example.test/'><q cite='javascript:alert(1)'>words</q></blockquote><del cite='text' datetime='2020'>old</del>	wordsold	<blockquote cite="https://example.test/"><q>words</q></blockquote><del cite="text" datetime="2020">old</del>	0
+<xmp><img onerror=alert(1)></xmp><plaintext><script>alert(1)</script>	<img onerror=alert(1)><script>alert(1)</script>	&lt;img onerror=alert(1)&gt;&lt;script&gt;alert(1)&lt;/script&gt;	0
+<p id='foo" onload="bad' lang='en" onmouseover="pwn' title='abc &amp; def'>test</p>	test\n\n	<p id="foo&#34; onload=&#34;bad" lang="en&#34; onmouseover=&#34;pwn">test</p>	0
+<img src='javascript:alert(1)' alt='placeholder'><a href='javascript:evil' id='kept'>kept</a>	kept	<img alt="placeholder"/><a id="kept">kept</a>	0
+<svg/onload=evil()><g><a href='javascript:evil'>no</a></g></svg><p>real</p>	noreal\n\n	no<p>real</p>	0
+<a href='https://example.com/path?gclid=K&amp;foo=2&amp;foo=1&amp;empty&amp;utm_id=X#ok'>q</a>	q	<a href="https://example.com/path?empty=&amp;foo=2&amp;foo=1#ok" rel="nofollow noreferrer noopener" target="_blank">q</a>	0
+<a href='https://example.com/?UTM_Term=1&amp;safe=%2F%26%3D%20&amp;mc_eid=xx&amp;mkt_tok=xx'>q</a>	q	<a href="https://example.com/?safe=%2F%26%3D+" rel="nofollow noreferrer noopener" target="_blank">q</a>	0
+<img src='https://images.example/a' data-remote-id='fake' srcset='https://bad 2x' onerror='bad' width='2'><img src='https://b.test/a' height='0'>			2
+<a href='http://ok.test/path' href='javascript:alert(1)'>dup</a><script src='x'></script>	dup	<a href="http://ok.test/path" rel="nofollow noreferrer noopener" target="_blank">dup</a>	0
+<p><svg><foreignObject><p>nested</p></foreignObject></svg><a href='https://ok.test/'>safe	nested\n\nsafe	<p></p><p>nested</p><a href="https://ok.test/" rel="nofollow noreferrer noopener" target="_blank">safe</a>	0
