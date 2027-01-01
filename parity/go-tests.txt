@@ -1,0 +1,26 @@
+950d93c · Go 1.26.12 linux/amd64 · PostgreSQL 18.7
+MAIL_TEST_POSTGRES_URI set, MAIL_ACCESS_REHEARSAL=1
+go test -count=1 -race -json ./...
+
+Package                                         Tests incl. subtests   Seconds
+mail                                               0 no test files       0.000
+mail/cmd/mail                                     15 pass                1.330
+mail/cmd/mail/authhttp                            13 pass                2.086
+mail/cmd/mail/mailhttp                            18 pass                1.176
+mail/config                                        0 no test files       0.000
+mail/imap                                         44 pass                1.613
+mail/internal/components/auth                      7 pass                1.370
+mail/internal/components/mailsync                 42 pass               61.059
+mail/internal/httpcancel                           2 pass                1.020
+mail/internal/mailmcp                              2 pass                1.092
+mail/internal/mailmessage                          2 pass                1.024
+mail/internal/mailprovider                         1 pass                1.010
+mail/internal/pg                                   0 no test files       0.000
+mail/internal/pg/pgtest                            0 no test files       0.000
+mail/internal/publichttp                           0 no test files       0.000
+mail/smtp                                         17 pass                1.024
+mail/tools                                       126 pass                1.053
+mail/web                                           0 no test files       0.000
+
+142 top-level tests + 147 subtests = 289 passed; 0 failed, 0 tests skipped.
+12 packages passed, 6 without tests. TestAccessActiveWorkRehearsal passed (50.450 s).
