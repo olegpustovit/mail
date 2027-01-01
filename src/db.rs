@@ -8,6 +8,866 @@ use std::io;
 /// Every file in migrations/, for `mote_pg::migrate`.
 pub const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_legacy.sql"))];
 
+/// Queries from `src/sql/auth.sql`.
+pub mod auth {
+    use super::*;
+
+    pub async fn sweep(db: &mut Pg) -> Result<(), Error> {
+        static SQL: &str = r"DELETE FROM auth WHERE expires < now()";
+        let params = [];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub struct Record<'a> {
+        pub subject: &'a str,
+        pub email: &'a str,
+        pub data: &'a str,
+        pub client_id: &'a str,
+        pub redirect: &'a str,
+        pub challenge: &'a str,
+        pub resource: &'a str,
+        pub family: &'a str,
+    }
+
+    impl<'a> Record<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                subject: super::need(r.text()?, "subject")?,
+                email: super::need(r.text()?, "email")?,
+                data: super::need(r.text()?, "data")?,
+                client_id: super::need(r.text()?, "client_id")?,
+                redirect: super::need(r.text()?, "redirect")?,
+                challenge: super::need(r.text()?, "challenge")?,
+                resource: super::need(r.text()?, "resource")?,
+                family: super::need(r.text()?, "family")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"subject\":");
+            json::str(out, self.subject.as_bytes());
+            out.extend_from_slice(b",\"email\":");
+            json::str(out, self.email.as_bytes());
+            out.extend_from_slice(b",\"data\":");
+            json::str(out, self.data.as_bytes());
+            out.extend_from_slice(b",\"client_id\":");
+            json::str(out, self.client_id.as_bytes());
+            out.extend_from_slice(b",\"redirect\":");
+            json::str(out, self.redirect.as_bytes());
+            out.extend_from_slice(b",\"challenge\":");
+            json::str(out, self.challenge.as_bytes());
+            out.extend_from_slice(b",\"resource\":");
+            json::str(out, self.resource.as_bytes());
+            out.extend_from_slice(b",\"family\":");
+            json::str(out, self.family.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn record(
+        db: &mut Pg,
+        id: &str,
+        kind: &str,
+        mut row: impl FnMut(Record<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT subject,email,data,client_id,redirect,challenge,resource,family
+FROM auth WHERE id=$1 AND kind=$2 AND expires > now()";
+        let params = [Param::Text(id), Param::Text(kind)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Record::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn take_consent(
+        db: &mut Pg,
+        id: &str,
+        mut row: impl FnMut(Record<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"DELETE FROM auth WHERE id=$1 AND kind='consent' AND expires > now()
+RETURNING subject,email,data,client_id,redirect,challenge,resource,family";
+        let params = [Param::Text(id)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Record::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn put(
+        db: &mut Pg,
+        id: &str,
+        kind: &str,
+        email: &str,
+        subject: &str,
+        data: &str,
+        seconds: i32,
+    ) -> Result<(), Error> {
+        static SQL: &str = r"INSERT INTO auth (id,kind,email,subject,data,created,expires)
+VALUES ($1,$2,$3,$4,$5,now(),now()+$6::integer*interval '1 second')";
+        let params = [
+            Param::Text(id),
+            Param::Text(kind),
+            Param::Text(email),
+            Param::Text(subject),
+            Param::Text(data),
+            Param::Int4(seconds),
+        ];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub async fn code(
+        db: &mut Pg,
+        id: &str,
+        email: &str,
+        subject: &str,
+        client_id: &str,
+        redirect: &str,
+        challenge: &str,
+        resource: &str,
+    ) -> Result<(), Error> {
+        static SQL: &str = r"INSERT INTO auth (id,kind,email,subject,client_id,redirect,challenge,resource,created,expires)
+VALUES ($1,'code',$2,$3,$4,$5,$6,$7,now(),now()+interval '5 minutes')";
+        let params = [
+            Param::Text(id),
+            Param::Text(email),
+            Param::Text(subject),
+            Param::Text(client_id),
+            Param::Text(redirect),
+            Param::Text(challenge),
+            Param::Text(resource),
+        ];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub struct LockClient<'a> {
+        pub lock: Option<&'a str>,
+    }
+
+    impl<'a> LockClient<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self { lock: r.text()? })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"lock\":");
+            match self.lock {
+                Some(v) => json::str(out, v.as_bytes()),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn lock_client(
+        db: &mut Pg,
+        client_id: &str,
+        mut row: impl FnMut(LockClient<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT pg_advisory_xact_lock(hashtextextended($1, 0))::text AS lock";
+        let params = [Param::Text(client_id)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match LockClient::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Rotate<'a> {
+        pub id: &'a str,
+    }
+
+    impl<'a> Rotate<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                id: super::need(r.text()?, "id")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"id\":");
+            json::str(out, self.id.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn rotate(
+        db: &mut Pg,
+        id: &str,
+        kind: &str,
+        access: &str,
+        refresh: &str,
+        family: &str,
+        mut row: impl FnMut(Rotate<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"WITH used AS (
+ DELETE FROM auth WHERE id=$1 AND kind=$2 AND expires>now() RETURNING *
+)
+INSERT INTO auth (id,kind,email,subject,client_id,redirect,challenge,resource,family,data,created,last_used,expires)
+SELECT t.id,t.kind,u.email,u.subject,u.client_id,u.redirect,u.challenge,u.resource,$5,u.data,
+       coalesce(u.created,now()),u.last_used,now()+t.ttl
+FROM used u CROSS JOIN (VALUES ($3::text,'access',interval '1 hour'),($4::text,'refresh',interval '720 hours')) t(id,kind,ttl)
+RETURNING id";
+        let params = [
+            Param::Text(id),
+            Param::Text(kind),
+            Param::Text(access),
+            Param::Text(refresh),
+            Param::Text(family),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Rotate::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn revoke_family(
+        db: &mut Pg,
+        family: &str,
+        email: &str,
+        client_id: &str,
+    ) -> Result<(), Error> {
+        static SQL: &str = r"DELETE FROM auth WHERE family=$1 AND kind IN ('access','refresh') AND email=$2 AND client_id=$3";
+        let params = [
+            Param::Text(family),
+            Param::Text(email),
+            Param::Text(client_id),
+        ];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub struct Touch<'a> {
+        pub id: &'a str,
+    }
+
+    impl<'a> Touch<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                id: super::need(r.text()?, "id")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"id\":");
+            json::str(out, self.id.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn touch(
+        db: &mut Pg,
+        id: &str,
+        mut row: impl FnMut(Touch<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"UPDATE auth SET last_used=now() WHERE id=$1 AND kind='access' AND expires>now() RETURNING id";
+        let params = [Param::Text(id)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Touch::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn revoke_client(db: &mut Pg, email: &str, client_id: &str) -> Result<(), Error> {
+        static SQL: &str = r"DELETE FROM auth WHERE email=$1 AND client_id=$2 AND kind IN ('access','refresh','code')";
+        let params = [Param::Text(email), Param::Text(client_id)];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub struct Clients<'a> {
+        pub client_id: &'a str,
+        pub data: Option<&'a str>,
+        pub granted: Option<Timestamp>,
+        pub last_used: Option<Timestamp>,
+    }
+
+    impl<'a> Clients<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                client_id: super::need(r.text()?, "client_id")?,
+                data: r.text()?,
+                granted: r.timestamptz()?.map(Timestamp),
+                last_used: r.timestamptz()?.map(Timestamp),
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"client_id\":");
+            json::str(out, self.client_id.as_bytes());
+            out.extend_from_slice(b",\"data\":");
+            match self.data {
+                Some(v) => json::str(out, v.as_bytes()),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.extend_from_slice(b",\"granted\":");
+            match self.granted {
+                Some(v) => v.write_json(out),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.extend_from_slice(b",\"last_used\":");
+            match self.last_used {
+                Some(v) => v.write_json(out),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn clients(
+        db: &mut Pg,
+        email: &str,
+        mut row: impl FnMut(Clients<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT a.client_id AS "client_id!", c.data AS "data?", min(a.created) AS granted,max(a.last_used) AS last_used
+FROM auth a LEFT JOIN auth c ON c.kind='client' AND c.id=rtrim(translate(encode(sha256(convert_to(a.client_id,'UTF8')), 'base64'),'+/','-_'),'=')
+WHERE a.email=$1 AND a.kind IN ('access','refresh') AND a.expires>now() AND a.client_id<>''
+GROUP BY a.client_id,c.data ORDER BY max(a.last_used) DESC NULLS LAST"#;
+        let params = [Param::Text(email)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Clients::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct ActiveSession<'a> {
+        pub id: &'a str,
+    }
+
+    impl<'a> ActiveSession<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                id: super::need(r.text()?, "id")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"id\":");
+            json::str(out, self.id.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn active_session(
+        db: &mut Pg,
+        email: &str,
+        id: &str,
+        mut row: impl FnMut(ActiveSession<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str =
+            r"SELECT id FROM auth WHERE email=$1 AND id=$2 AND kind='session' AND expires>now()";
+        let params = [Param::Text(email), Param::Text(id)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match ActiveSession::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Sessions<'a> {
+        pub id: &'a str,
+        pub data: &'a str,
+        pub created: Option<Timestamp>,
+        pub expires: Timestamp,
+    }
+
+    impl<'a> Sessions<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                id: super::need(r.text()?, "id")?,
+                data: super::need(r.text()?, "data")?,
+                created: r.timestamptz()?.map(Timestamp),
+                expires: super::need(r.timestamptz()?.map(Timestamp), "expires")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"id\":");
+            json::str(out, self.id.as_bytes());
+            out.extend_from_slice(b",\"data\":");
+            json::str(out, self.data.as_bytes());
+            out.extend_from_slice(b",\"created\":");
+            match self.created {
+                Some(v) => v.write_json(out),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.extend_from_slice(b",\"expires\":");
+            self.expires.write_json(out);
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn sessions(
+        db: &mut Pg,
+        email: &str,
+        mut row: impl FnMut(Sessions<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT id,data,created,expires AS "expires!" FROM auth WHERE email=$1 AND kind='session' AND expires>now()"#;
+        let params = [Param::Text(email)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Sessions::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn logout(db: &mut Pg, id: &str) -> Result<(), Error> {
+        static SQL: &str = r"DELETE FROM auth WHERE id=$1 AND kind='session'";
+        let params = [Param::Text(id)];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub async fn revoke_other_sessions(db: &mut Pg, email: &str, id: &str) -> Result<(), Error> {
+        static SQL: &str = r"DELETE FROM auth WHERE email=$1 AND kind='session' AND id<>$2";
+        let params = [Param::Text(email), Param::Text(id)];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub async fn bind(db: &mut Pg, subject: &str, email: &str) -> Result<(), Error> {
+        static SQL: &str = r"INSERT INTO identities(subject,email,created) VALUES ($1,$2,now()) ON CONFLICT DO NOTHING";
+        let params = [Param::Text(subject), Param::Text(email)];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub struct Owner<'a> {
+        pub email: &'a str,
+    }
+
+    impl<'a> Owner<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                email: super::need(r.text()?, "email")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"email\":");
+            json::str(out, self.email.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn owner(
+        db: &mut Pg,
+        subject: &str,
+        mut row: impl FnMut(Owner<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT email FROM identities WHERE subject=$1";
+        let params = [Param::Text(subject)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Owner::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Subject<'a> {
+        pub subject: &'a str,
+    }
+
+    impl<'a> Subject<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                subject: super::need(r.text()?, "subject")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"subject\":");
+            json::str(out, self.subject.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn subject(
+        db: &mut Pg,
+        email: &str,
+        mut row: impl FnMut(Subject<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT subject FROM identities WHERE email=$1";
+        let params = [Param::Text(email)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Subject::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Owners<'a> {
+        pub scope: &'a str,
+    }
+
+    impl<'a> Owners<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                scope: super::need(r.text()?, "scope")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"scope\":");
+            json::str(out, self.scope.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn owners(db: &mut Pg, mut row: impl FnMut(Owners<'_>)) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT email AS "scope!" FROM accounts WHERE length(secret)>0 UNION ALL SELECT scope FROM linked_mailboxes"#;
+        let params = [];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Owners::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Mailboxes<'a> {
+        pub address: &'a str,
+        pub provider: &'a str,
+        pub scope: &'a str,
+        pub mailbox_id: &'a str,
+    }
+
+    impl<'a> Mailboxes<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                address: super::need(r.text()?, "address")?,
+                provider: super::need(r.text()?, "provider")?,
+                scope: super::need(r.text()?, "scope")?,
+                mailbox_id: super::need(r.text()?, "mailbox_id")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"address\":");
+            json::str(out, self.address.as_bytes());
+            out.extend_from_slice(b",\"provider\":");
+            json::str(out, self.provider.as_bytes());
+            out.extend_from_slice(b",\"scope\":");
+            json::str(out, self.scope.as_bytes());
+            out.extend_from_slice(b",\"mailbox_id\":");
+            json::str(out, self.mailbox_id.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn mailboxes(
+        db: &mut Pg,
+        owner: &str,
+        address: Option<&str>,
+        mut row: impl FnMut(Mailboxes<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT address AS "address!",provider AS "provider!",scope AS "scope!",mailbox_id AS "mailbox_id!" FROM (
+ SELECT icloud_email AS address,'icloud' AS provider,email AS scope,mailbox_id,0 AS priority FROM accounts WHERE email=$1 AND length(secret)>0
+ UNION ALL SELECT address,provider,scope,'',1 FROM linked_mailboxes WHERE owner=$1
+) boxes WHERE $2::text IS NULL OR address=$2 ORDER BY priority,address"#;
+        let params = [
+            Param::Text(owner),
+            address.map_or(Param::Null, |v| Param::Text(v)),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Mailboxes::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Credentials<'a> {
+        pub provider: &'a str,
+        pub address: &'a str,
+        pub secret: &'a [u8],
+    }
+
+    impl<'a> Credentials<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                provider: super::need(r.text()?, "provider")?,
+                address: super::need(r.text()?, "address")?,
+                secret: super::need(r.bytea()?, "secret")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"provider\":");
+            json::str(out, self.provider.as_bytes());
+            out.extend_from_slice(b",\"address\":");
+            json::str(out, self.address.as_bytes());
+            out.extend_from_slice(b",\"secret\":");
+            super::hex_string(out, self.secret);
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn credentials(
+        db: &mut Pg,
+        owner: &str,
+        scope: &str,
+        mut row: impl FnMut(Credentials<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT 'icloud' AS "provider!",icloud_email AS "address!",secret AS "secret!" FROM accounts WHERE email=$1 AND $2::text=$1 AND secret IS NOT NULL
+UNION ALL SELECT provider,address,secret FROM linked_mailboxes WHERE owner=$1 AND scope=$2 AND $1<>$2"#;
+        let params = [Param::Text(owner), Param::Text(scope)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Credentials::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct CreatePrimary<'a> {
+        pub email: &'a str,
+    }
+
+    impl<'a> CreatePrimary<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                email: super::need(r.text()?, "email")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"email\":");
+            json::str(out, self.email.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn create_primary(
+        db: &mut Pg,
+        owner: &str,
+        address: &str,
+        secret: &[u8],
+        generation: &str,
+        mut row: impl FnMut(CreatePrimary<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"INSERT INTO accounts(email,icloud_email,secret,mailbox_id) VALUES ($1,$2,$3,$4) ON CONFLICT (email) DO NOTHING RETURNING email";
+        let params = [
+            Param::Text(owner),
+            Param::Text(address),
+            Param::Bytea(secret),
+            Param::Text(generation),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match CreatePrimary::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn save_primary(
+        db: &mut Pg,
+        owner: &str,
+        address: &str,
+        secret: &[u8],
+        generation: &str,
+    ) -> Result<(), Error> {
+        static SQL: &str = r"INSERT INTO accounts(email,icloud_email,secret) VALUES ($1,$2,$3)
+ON CONFLICT (email) DO UPDATE SET icloud_email=EXCLUDED.icloud_email, secret=EXCLUDED.secret,
+ mailbox_id=CASE WHEN accounts.mailbox_id<>'' AND accounts.icloud_email<>EXCLUDED.icloud_email THEN $4 ELSE accounts.mailbox_id END";
+        let params = [
+            Param::Text(owner),
+            Param::Text(address),
+            Param::Bytea(secret),
+            Param::Text(generation),
+        ];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+
+    pub struct SaveMailbox<'a> {
+        pub scope: &'a str,
+    }
+
+    impl<'a> SaveMailbox<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                scope: super::need(r.text()?, "scope")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"scope\":");
+            json::str(out, self.scope.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn save_mailbox(
+        db: &mut Pg,
+        owner: &str,
+        address: &str,
+        provider: &str,
+        scope: &str,
+        secret: &[u8],
+        mut row: impl FnMut(SaveMailbox<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"INSERT INTO linked_mailboxes(owner,address,provider,scope,secret) VALUES ($1,$2,$3,$4,$5)
+ON CONFLICT (owner,address) DO UPDATE SET secret=EXCLUDED.secret WHERE linked_mailboxes.provider=EXCLUDED.provider RETURNING scope";
+        let params = [
+            Param::Text(owner),
+            Param::Text(address),
+            Param::Text(provider),
+            Param::Text(scope),
+            Param::Bytea(secret),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match SaveMailbox::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct DeletePrimary<'a> {
+        pub email: &'a str,
+    }
+
+    impl<'a> DeletePrimary<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                email: super::need(r.text()?, "email")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"email\":");
+            json::str(out, self.email.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn delete_primary(
+        db: &mut Pg,
+        owner: &str,
+        address: Option<&str>,
+        generation: Option<&str>,
+        mut row: impl FnMut(DeletePrimary<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"DELETE FROM accounts WHERE email=$1 AND ($2::text IS NULL OR (icloud_email=$2 AND mailbox_id=$3)) RETURNING email";
+        let params = [
+            Param::Text(owner),
+            address.map_or(Param::Null, |v| Param::Text(v)),
+            generation.map_or(Param::Null, |v| Param::Text(v)),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match DeletePrimary::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn delete_mailbox(db: &mut Pg, owner: &str, scope: &str) -> Result<(), Error> {
+        static SQL: &str = r"DELETE FROM linked_mailboxes WHERE owner=$1 AND scope=$2";
+        let params = [Param::Text(owner), Param::Text(scope)];
+        db.query(SQL, &params, |_| {}).await?;
+        Ok(())
+    }
+}
+
 /// Queries from `src/sql/store.sql`.
 pub mod store {
     use super::*;
