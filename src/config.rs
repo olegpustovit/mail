@@ -1,5 +1,5 @@
 //! Test destinations are read before starting the runtime, including for stdio.
-#[cfg(debug_assertions)]
+#[cfg(feature = "parity")]
 mod fixtures {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::{
@@ -93,5 +93,5 @@ mod fixtures {
         assert!(certificate("not PEM").is_err());
     }
 }
-#[cfg(debug_assertions)]
-pub use fixtures::{TestMail, init, test_mail};
+#[cfg(feature = "parity")]
+pub use fixtures::{init, test_mail};

@@ -13,6 +13,7 @@ for untrusted binaries. Do not run with Python assertions disabled.
 
 ## Compare a candidate
 
+	cargo build --features parity
 	x=target/debug/mail
 	mkdir -p parity/.work
 	python3 parity/run.py "$x" > parity/.work/candidate.jsonl &&
@@ -26,7 +27,7 @@ or abnormal shutdown is a failure even if a partial transcript exists. Output is
 line-buffered; the last completed route and traceback locate a mismatch. Server logs
 are discarded; secrets, form bodies and cookie values are not in the transcript.
 
-**Debug-only integration contract:** under cfg(debug_assertions) only, accept
+**Debug-only integration contract:** only in debug builds with the parity feature, accept
 MAIL_TEST_IMAP_ADDR and MAIL_TEST_SMTP_ADDR as literal 127.0.0.1:port TCP destinations
 and MAIL_TEST_CA_FILE as an absolute PEM test trust root (also supplied as
 SSL_CERT_FILE for Go). Require loopback and reject partial overrides. Use these
