@@ -3,6 +3,7 @@ use std::{future::poll_fn, task::Poll};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum EventKind {
+    Overflow,
     Mailbox,
     Expunge,
     Fetch,
@@ -57,6 +58,15 @@ pub(super) fn expand(ranges: &[(u32, u32)]) -> Result<Vec<u32>> {
 }
 impl<W: Wire> Client<W> {
     pub fn pop_event(&mut self) -> Option<SyncEvent> {
+        // Go has a separate one-slot wake channel; overflow never evicts a folder event.
+        if std::mem::take(&mut self.overflow) {
+            return Some(SyncEvent {
+                kind: EventKind::Overflow,
+                folder: "INBOX".into(),
+                earlier: false,
+                ranges: Vec::new(),
+            });
+        }
         self.events.pop_front()
     }
     pub(super) fn unsolicited(&mut self, row: &Row, command: &str) -> Result<()> {
@@ -94,13 +104,7 @@ impl<W: Wire> Client<W> {
             _ => return Ok(()),
         };
         if self.events.len() == 64 {
-            self.events.pop_back();
-            self.events.push_back(SyncEvent {
-                kind: EventKind::Mailbox,
-                folder: "INBOX".into(),
-                earlier: false,
-                ranges: vec![],
-            });
+            self.overflow = true;
         } else {
             self.events.push_back(SyncEvent {
                 kind,
