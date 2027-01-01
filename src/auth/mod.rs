@@ -33,6 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wire::*;
+pub(crate) use wire::{Params, decode, plain, quote, reply};
 
 #[derive(Debug)]
 pub enum Error {
@@ -195,6 +196,9 @@ impl Service {
     }
     pub async fn session(&self, r: &Req<'_>) -> Result<String, Error> {
         let token = session_cookie(r).ok_or(Error::Unauthorized)?;
+        self.session_token(token).await
+    }
+    pub(crate) async fn session_token(&self, token: &str) -> Result<String, Error> {
         let rec = record(token, "session").await?;
         if !allowed(&rec.email) {
             return Err(Error::Unauthorized);

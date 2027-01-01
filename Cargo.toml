@@ -10,7 +10,7 @@ count = ["mote/count"]
 parity = ["mote-tls/test-ca"]
 
 [dependencies]
-mote = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["upload"] }
+mote = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["upload", "task"] }
 mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["listen"] }
 mote-tls = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }
 mote-mcp = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }

@@ -95,3 +95,85 @@ mod fixtures {
 }
 #[cfg(feature = "parity")]
 pub use fixtures::{init, test_mail};
+
+use std::{env, io};
+pub fn setting(primary: &str, tooling: &str) -> String {
+    env::var(primary)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var(tooling).ok())
+        .unwrap_or_default()
+}
+
+pub fn database(raw: &str) -> io::Result<String> {
+    let (base, query) = raw.split_once('?').unwrap_or((raw, ""));
+    if base.is_empty() {
+        return Err(io::Error::other("MAIL_POSTGRES_URI is required"));
+    }
+    let mut url = base.to_owned();
+    let mut pool = false;
+    let invalid = || io::Error::other("invalid MAIL_POSTGRES_URI option");
+    for pair in query.split('&').filter(|v| !v.is_empty()) {
+        let (key, value) = pair.split_once('=').ok_or_else(invalid)?;
+        let key = crate::auth::decode(key, true).ok_or_else(invalid)?;
+        let value = crate::auth::decode(value, true).ok_or_else(invalid)?;
+        match key.as_str() {
+            "sslmode" => match value.as_str() {
+                "disable" | "allow" | "prefer" => (),
+                "require" | "verify-ca" | "verify-full" => {
+                    return Err(io::Error::other(format!(
+                        "sslmode={value} requires PostgreSQL TLS, unavailable in mote-pg"
+                    )));
+                }
+                _ => return Err(io::Error::other("invalid sslmode")),
+            },
+            "search_path"
+                if !url.contains('?')
+                    && !value.is_empty()
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',')) =>
+            {
+                url.push_str("?search_path=");
+                url.push_str(&value)
+            }
+            k if k.starts_with("pool_") => pool = true,
+            k if k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
+                return Err(io::Error::other(format!(
+                    "unsupported PostgreSQL option: {k}"
+                )));
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if pool {
+        mote::log::event("warn", "ignoring pgxpool options; using mote-pg pool", &[])
+    }
+    Ok(url)
+}
+#[test]
+fn postgres_options_do_not_leak_or_downgrade_required_tls() {
+    let base = "postgres://user:secret@localhost/db";
+    for mode in ["disable", "allow", "prefer"] {
+        assert_eq!(
+            database(&format!("{base}?sslmode={mode}&search_path=a%2Cb")).unwrap(),
+            format!("{base}?search_path=a,b")
+        )
+    }
+    for option in [
+        "sslmode=require",
+        "sslmode=verify-ca",
+        "sslmode=verify-full",
+        "sslmode=disable&sslmode=require",
+        "connect_timeout=2",
+        "bogus=secret",
+        "search_path=a%26b",
+    ] {
+        let e = database(&format!("{base}?{option}"))
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("secret"));
+        assert!(e.contains(option.split('=').next().unwrap()));
+    }
+    assert!(database("").is_err());
+}
