@@ -38,7 +38,6 @@ fn main() -> io::Result<()> {
     } else {
         addr
     };
-    log::paths(|_| "");
     rt::shutdown_grace(30);
     let failure = Rc::new(Cell::new(None));
     let result = failure.clone();

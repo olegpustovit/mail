@@ -85,9 +85,10 @@ fn endpoint(url: &str) -> bool {
 fn local(path: &str) -> bool {
     path.len() <= 2048
         && path.starts_with('/')
-        && !path.contains(['\\', '\r', '\n', '\0'])
+        // Browsers drop tabs from a Location, so "/<tab>/host" would leave this site.
+        && !path.contains(|c: char| c == '\\' || c.is_control())
         && decode(path, false)
-            .is_some_and(|s| !s.starts_with("//") && !s.contains(['\\', '\r', '\n', '\0']))
+            .is_some_and(|s| !s.starts_with("//") && !s.contains(|c: char| c == '\\' || c.is_control()))
 }
 fn now() -> i64 {
     SystemTime::now()
@@ -562,6 +563,8 @@ mod tests {
             "/\\evil.test",
             "/%2f%2fevil.test",
             "/%5cevil.test",
+            "/\t/evil.test",
+            "/%09/evil.test",
             "/%0d%0aLocation:evil",
             "/%xx",
         ] {
