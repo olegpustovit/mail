@@ -99,6 +99,14 @@ fn journal_recovery_and_threading() {
             .await?,
             4
         );
+        sql::rule_preview(db, "o", "a", "INBOX", |r| {
+            assert!(!r.data.0.contains("private"))
+        })
+        .await?;
+        sql::rule_page(db, "o", "a", "INBOX", 7, "", |r| {
+            assert!(!r.data.0.contains("private"))
+        })
+        .await?;
         let mut next = email("5");
         next.set("messageId", "<new>");
         next.set("subject", " FW:   Re:   <review>& ");
@@ -825,6 +833,7 @@ fn move_snooze_activity_and_retry_isolation() {
             sql::snoozed_at(db, "o", "a", "INBOX", "2", 7, |_| {}).await?,
             1
         );
+        db.batch("UPDATE mail_messages SET body_cached=true, data=data || '{\"bodyPlain\":\"cached body\"}'::jsonb").await?;
         w.snooze_failed(db, "a", "$terminalmail_m").await?;
         sql::message(db, "o", "a", &key, |r| {
             assert!(r.data.0.contains("RETURN: PAUSED"))
@@ -835,6 +844,20 @@ fn move_snooze_activity_and_retry_isolation() {
             assert!(!r.data.0.contains("snoozeError"))
         })
         .await?;
+        assert_eq!(
+            sql::changes(db, "o", "a", 2, |r| assert!(
+                !r.data.0.contains("cached body")
+            ))
+            .await?,
+            2
+        );
+        assert_eq!(
+            sql::cached(db, "o", "a", &key, |r| assert!(
+                r.data.0.contains("cached body")
+            ))
+            .await?,
+            1
+        );
         sql::wake(db, &id, "o", "a", "INBOX", true, false).await?;
         assert_eq!(
             sql::due_move(db, |r| assert!(r.undo && r.state == "waking")).await?,

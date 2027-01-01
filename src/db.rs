@@ -1033,8 +1033,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         key: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str =
-            r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3"#;
         let params = [Param::Text(owner), Param::Text(account), Param::Text(key)];
         let mut failed = Ok(());
         let rows = db
@@ -1252,7 +1251,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         flag: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key"#;
         let params = [Param::Text(owner), Param::Text(account), Param::Text(flag)];
         let mut failed = Ok(());
         let rows = db
@@ -1273,7 +1272,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         folder: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),
@@ -1300,7 +1299,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         after: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),

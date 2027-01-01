@@ -18,7 +18,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
 UPDATE mail_messages SET body_cached = true, data = data || jsonb_build_object('bodyPlain', $4::text, 'bodyHTML', $5::text, 'inlineImages', $6::jsonb) WHERE key = $1 AND owner = $2 AND account = $3;
 
 -- name: message(owner, account, key) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3;
 
 -- name: cached(owner, account, key) -> Message
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3 AND body_cached;
@@ -45,13 +45,13 @@ SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",false AS "bo
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 ORDER BY date DESC,key;
 
 -- name: with_flag(owner, account, flag) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key;
 
 -- name: rule_preview(owner, account, folder) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500;
 
 -- name: rule_page(owner, account, folder, validity, after) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200;
 
 -- name: allocate(owner, amount)
 INSERT INTO mail_sync_counters (owner, value) VALUES ($1, $2) ON CONFLICT (owner) DO UPDATE SET value = mail_sync_counters.value + $2 RETURNING value;
