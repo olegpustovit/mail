@@ -183,3 +183,12 @@ fn attachment_and_header_bounds() {
         assert!(encode(&[(key, value)], "", false, &[]).is_err());
     }
 }
+
+#[test]
+fn envelope_without_multipart_body() {
+    let raw=b"Content-Type: multipart/mixed; boundary=mail\r\nFrom: Mira <m@test>\r\nSubject: Hello\r\n\r\n";
+    assert!(parse(raw).is_err());
+    let message = parse_headers(raw).unwrap();
+    assert_eq!(message.subject, "Hello");
+    assert_eq!(message.from, "Mira <m@test>");
+}

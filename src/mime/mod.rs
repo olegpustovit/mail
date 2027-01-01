@@ -367,30 +367,39 @@ impl Reader {
     }
 }
 
+fn envelope(h: &[MailHeader<'_>]) -> Message {
+    let value = |key| h.get_first_value(key).unwrap_or_default();
+    Message {
+        subject: value("Subject"),
+        date: parse_date(&value("Date")),
+        date_offset: date_offset(&value("Date")),
+        from: addresses(h, "From").into_iter().next().unwrap_or_default(),
+        to: addresses(h, "To"),
+        cc: addresses(h, "Cc"),
+        bcc: addresses(h, "Bcc"),
+        message_id: mailparse::msgidparse(&value("Message-ID"))
+            .ok()
+            .and_then(|v| v.first().cloned())
+            .unwrap_or_default(),
+        references: mailparse::msgidparse(&value("In-Reply-To"))
+            .map(|v| v.to_vec())
+            .unwrap_or_default(),
+        ..Message::default()
+    }
+}
+
+pub fn parse_headers(raw: &[u8]) -> Result<Message, Error> {
+    let (h, _) = headers(raw)?;
+    Ok(envelope(&h))
+}
+
 pub fn parse(raw: &[u8]) -> Result<Message, Error> {
     if raw.len() > MAX_MESSAGE_SIZE {
         return Err(Error::TooLarge);
     }
     let (h, body) = headers(raw)?;
-    let value = |key| h.get_first_value(key).unwrap_or_default();
     let mut reader = Reader {
-        message: Message {
-            subject: value("Subject"),
-            date: parse_date(&value("Date")),
-            date_offset: date_offset(&value("Date")),
-            from: addresses(&h, "From").into_iter().next().unwrap_or_default(),
-            to: addresses(&h, "To"),
-            cc: addresses(&h, "Cc"),
-            bcc: addresses(&h, "Bcc"),
-            message_id: mailparse::msgidparse(&value("Message-ID"))
-                .ok()
-                .and_then(|v| v.first().cloned())
-                .unwrap_or_default(),
-            references: mailparse::msgidparse(&value("In-Reply-To"))
-                .map(|v| v.to_vec())
-                .unwrap_or_default(),
-            ..Message::default()
-        },
+        message: envelope(&h),
         parts: 0,
         partial: false,
         got_plain: false,
