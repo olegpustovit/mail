@@ -23,10 +23,11 @@ pub(super) fn update_flags(d: &mut Doc, e: &Email) -> Result<()> {
     Ok(())
 }
 // Stored Email dates are Go RFC3339; retain the sender's numeric zone on a cache hit.
-pub(super) fn date(s: &str) -> Option<(i64, i32)> {
-    if s == "0001-01-01T00:00:00Z" || !s.is_ascii() || s.len() < 20 {
+fn date(s: &str) -> Option<(i64, i32)> {
+    if s == "0001-01-01T00:00:00Z" {
         return None;
     }
+    let ts = Service::parse_timestamp(s).ok()?;
     let zone = if s.ends_with('Z') {
         0
     } else {
@@ -38,18 +39,7 @@ pub(super) fn date(s: &str) -> Option<(i64, i32)> {
         };
         sign * (z[1..3].parse::<i32>().ok()? * 3600 + z[4..].parse::<i32>().ok()? * 60)
     };
-    let month = s[5..7].parse::<usize>().ok()?;
-    let name = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ]
-    .get(month.checked_sub(1)?)?;
-    let time = mime::parse_date(&format!(
-        "{} {name} {} {} +0000",
-        &s[8..10],
-        &s[..4],
-        &s[11..19]
-    ))?;
-    Some((time - i64::from(zone), zone))
+    Some((ts.unix_micros().div_euclid(1_000_000), zone))
 }
 fn email(d: &Doc) -> Result<Email> {
     let parsed = date(&d.text("date"));
@@ -165,7 +155,7 @@ impl Mailbox {
         self
     }
     pub(super) async fn connection(&self) -> Result<Lease> {
-        let c = self.s.acquire(&self.owner, &self.actor).await?;
+        let c = Box::pin(self.s.acquire(&self.owner, &self.actor)).await?;
         if c.address != self.account {
             return Err(Error::AccountChanged);
         }
@@ -268,8 +258,9 @@ impl Mailbox {
         }
         let list: Vec<_> = names.iter().map(String::as_str).collect();
         let since = f.since.map(pg_time).or_else(|| {
-            (f.last_days > 0)
-                .then(|| pg_time(now_us() / 1_000_000 - i64::from(f.last_days) * 86400))
+            (f.last_days > 0).then(|| {
+                pg_time(outbox::now().unix_micros() / 1_000_000 - i64::from(f.last_days) * 86400)
+            })
         });
         let before = f.before.map(pg_time);
         let mut db = pg::get().await?;
@@ -285,7 +276,7 @@ impl Mailbox {
         )
         .await?;
         let mut rows = Rows::default();
-        if !count {
+        if !count && f.offset < total {
             sql::list_messages(
                 &mut db,
                 &self.owner,
@@ -295,17 +286,23 @@ impl Mailbox {
                 before,
                 f.unread_only,
                 f.sort_by_date || names.len() > 1,
-                f.offset as i64,
-                (f.limit > 0).then_some(f.limit as i64),
+                i64::try_from(f.offset).unwrap_or(i64::MAX),
+                (f.limit > 0).then(|| i64::try_from(f.limit).unwrap_or(i64::MAX)),
                 |r| rows.add(r.data.0),
             )
             .await?;
         }
         drop(db);
-        Ok((
-            rows.finish()?.iter().map(email).collect::<Result<_>>()?,
-            total,
-        ))
+        let mut budget = 128usize << 20;
+        let mut emails = Vec::new();
+        for row in rows.finish()? {
+            let mail = email(&row)?;
+            budget = budget
+                .checked_sub(mail.metadata_bytes())
+                .ok_or(imap::Error::Limit("SEARCH results"))?;
+            emails.push(mail)
+        }
+        Ok((emails, total))
     }
     pub async fn cached_email(
         &self,
@@ -542,11 +539,7 @@ impl Position {
             let folder = d.text("folder");
             let before = d.raw("before").unwrap_or("0").parse().ok()?;
             let validity = d.raw("validity").unwrap_or("0").parse().ok()?;
-            if folder.is_empty()
-                || folder.len() > 1000
-                || folder.contains(['\r', '\n', '\0'])
-                || before > 0 && validity == 0
-            {
+            if !moves::valid_folder(&folder) || before > 0 && validity == 0 {
                 return None;
             }
             Some(Self {
@@ -598,87 +591,90 @@ impl Service {
             cursor: self.cursor(scope, account).await?,
             ..Default::default()
         };
-        rt::timeout(30 * SECOND, async {
-            let mut c = self.acquire(scope, "web").await?;
-            if c.address != account {
-                return Err(Error::Invalid("iCloud account changed"));
-            }
-            store::check_rename(&mut *pg::get().await?, scope, account).await?;
-            let start = if pos.folder.is_empty() {
-                0
-            } else if let Ok(i) = folders.binary_search(&pos.folder) {
-                i
-            } else {
-                result.reset = true;
-                return Ok(result);
-            };
-            for (i, name) in folders.iter().enumerate().skip(start) {
-                let filters = EmailFilters {
-                    advanced: true,
-                    limit: 200,
-                    before_uid: pos.before,
-                    expected_validity: pos.validity,
-                    ..Default::default()
-                };
-                let page = match c.mail.search_page(name, query, &filters).await {
-                    Err(imap::Error::LocationChanged) => {
-                        result.reset = true;
-                        return Ok(result);
-                    }
-                    res => res?,
-                };
-                pos = Position::default();
-                if page.messages.is_empty() && page.next_uid == 0 {
-                    continue;
+        rt::timeout(
+            30 * SECOND,
+            Box::pin(async {
+                let mut c = self.acquire(scope, "web").await?;
+                if c.address != account {
+                    return Err(Error::Invalid("iCloud account changed"));
                 }
-                if page.next_uid > 0 {
-                    result.next = Position::encode(name, page.next_uid, page.uid_validity)
-                } else if let Some(n) = folders.get(i + 1) {
-                    result.next = Position::encode(n, 0, 0)
-                }
-                result.more = !result.next.is_empty();
-                let keys: Vec<_> = page
-                    .messages
-                    .iter()
-                    .map(|e| store::message_key(scope, account, name, e.uid_validity, &e.id))
-                    .collect();
-                let mut stored: HashMap<_, _> = monitor::metadata(scope, account, &keys)
-                    .await?
-                    .into_iter()
-                    .map(|d| (d.text("key"), d))
-                    .collect();
-                for (e, key) in page.messages.into_iter().zip(keys) {
-                    if !plan.matches_metadata(&e) {
+                store::check_rename(&mut *pg::get().await?, scope, account).await?;
+                let start = if pos.folder.is_empty() {
+                    0
+                } else if let Ok(i) = folders.binary_search(&pos.folder) {
+                    i
+                } else {
+                    result.reset = true;
+                    return Ok(result);
+                };
+                for (i, name) in folders.iter().enumerate().skip(start) {
+                    let filters = EmailFilters {
+                        advanced: true,
+                        limit: 200,
+                        before_uid: pos.before,
+                        expected_validity: pos.validity,
+                        ..Default::default()
+                    };
+                    let page = match c.mail.search_page(name, query, &filters).await {
+                        Err(imap::Error::LocationChanged) => {
+                            result.reset = true;
+                            return Ok(result);
+                        }
+                        res => res?,
+                    };
+                    pos = Position::default();
+                    if page.messages.is_empty() && page.next_uid == 0 {
                         continue;
                     }
-                    let mut d = if let Some(mut d) = stored.remove(&key) {
-                        update_flags(&mut d, &e)?;
-                        d
-                    } else {
-                        let mut d = document(&e)?;
-                        d.set("key", &key);
-                        d.set("threadId", &key);
-                        d.set("folder", name);
-                        d.set("actor", "");
-                        d.set("_owner", scope);
-                        d.set("_account", account);
-                        d
-                    };
-                    d.remove("bodyPlain");
-                    d.remove("bodyHTML");
-                    set(&mut d, "syncId", result.cursor)?;
-                    result.messages.push(d)
+                    if page.next_uid > 0 {
+                        result.next = Position::encode(name, page.next_uid, page.uid_validity)
+                    } else if let Some(n) = folders.get(i + 1) {
+                        result.next = Position::encode(n, 0, 0)
+                    }
+                    result.more = !result.next.is_empty();
+                    let keys: Vec<_> = page
+                        .messages
+                        .iter()
+                        .map(|e| store::message_key(scope, account, name, e.uid_validity, &e.id))
+                        .collect();
+                    let mut stored: HashMap<_, _> = monitor::metadata(scope, account, &keys)
+                        .await?
+                        .into_iter()
+                        .map(|d| (d.text("key"), d))
+                        .collect();
+                    for (e, key) in page.messages.into_iter().zip(keys) {
+                        if !plan.matches_metadata(&e) {
+                            continue;
+                        }
+                        let mut d = if let Some(mut d) = stored.remove(&key) {
+                            update_flags(&mut d, &e)?;
+                            d
+                        } else {
+                            let mut d = document(&e)?;
+                            d.set("key", &key);
+                            d.set("threadId", &key);
+                            d.set("folder", name);
+                            d.set("actor", "");
+                            d.set("_owner", scope);
+                            d.set("_account", account);
+                            d
+                        };
+                        d.remove("bodyPlain");
+                        d.remove("bodyHTML");
+                        set(&mut d, "syncId", result.cursor)?;
+                        result.messages.push(d)
+                    }
+                    break;
                 }
-                break;
-            }
-            result.messages.sort_by_cached_key(|d| {
-                (
-                    std::cmp::Reverse(date(&d.text("date")).map(|v| v.0)),
-                    d.text("key"),
-                )
-            });
-            Ok(result)
-        })
+                result.messages.sort_by_cached_key(|d| {
+                    (
+                        std::cmp::Reverse(date(&d.text("date")).map(|v| v.0)),
+                        d.text("key"),
+                    )
+                });
+                Ok(result)
+            }),
+        )
         .await?
     }
     pub async fn undo_activity(&self, scope: &str, account: &str, sequence: i64) -> Result<()> {

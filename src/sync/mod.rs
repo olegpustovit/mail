@@ -5,15 +5,13 @@ use mote_pg as pg;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
-    future::poll_fn,
-    task::{Poll, Waker},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-use std::{
     fmt,
+    future::poll_fn,
     ops::{Deref, DerefMut},
     rc::Rc,
     sync::Arc,
+    task::{Poll, Waker},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use store::{Change, Doc, Timestamp, sql};
 mod mailbox;
@@ -28,16 +26,8 @@ mod session;
 use monitor::Monitor;
 use session::{Signal, Slot, State};
 const SECOND: Duration = Duration::from_secs(1);
-fn now_us() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as i64
-}
 fn stamp() -> String {
-    let mut b = vec![];
-    mote::json::rfc3339(&mut b, now_us());
-    String::from_utf8(b).unwrap()
+    outbox::stamp(outbox::now())
 }
 fn number<T: std::str::FromStr + Default>(d: &Doc, k: &str) -> T {
     d.raw(k).and_then(|v| v.parse().ok()).unwrap_or_default()
@@ -194,7 +184,7 @@ impl Rows {
         if self.error.is_some() {
             return;
         }
-        self.bytes += raw.len();
+        self.bytes += raw.len() + size_of::<imap::Email>();
         if self.bytes > 128 << 20 {
             self.error = Some(Error::Invalid("mail page too large"));
             return;

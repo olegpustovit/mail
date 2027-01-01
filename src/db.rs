@@ -4729,6 +4729,98 @@ pub mod sync {
         failed?;
         Ok(rows)
     }
+
+    pub struct Baseline {
+        pub value: i64,
+    }
+
+    impl Baseline {
+        fn read(mut r: Row<'_>) -> io::Result<Self> {
+            Ok(Self {
+                value: super::need(r.int8()?, "value")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"value\":");
+            json::num(out, self.value, 1);
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn baseline(
+        db: &mut Pg,
+        owner: &str,
+        mut row: impl FnMut(Baseline),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT value FROM mail_sync_counters WHERE owner=$1";
+        let params = [Param::Text(owner)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Baseline::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Previous<'a> {
+        pub seq: i64,
+        pub version: i64,
+        pub actor: &'a str,
+    }
+
+    impl<'a> Previous<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                seq: super::need(r.int8()?, "seq")?,
+                version: super::need(r.int8()?, "version")?,
+                actor: super::need(r.text()?, "actor")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"seq\":");
+            json::num(out, self.seq, 1);
+            out.extend_from_slice(b",\"version\":");
+            json::num(out, self.version, 1);
+            out.extend_from_slice(b",\"actor\":");
+            json::str(out, self.actor.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn previous(
+        db: &mut Pg,
+        owner: &str,
+        account: &str,
+        sequences: &[i64],
+        mut row: impl FnMut(Previous<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT seq, coalesce((data#>>'{before,syncId}')::bigint,0) AS "version!",
+    coalesce(data#>>'{before,actor}','') AS "actor!"
+FROM mail_changelog WHERE owner=$1 AND account=$2 AND seq=ANY($3::bigint[]) AND committed AND entity='msg'"#;
+        let params = [
+            Param::Text(owner),
+            Param::Text(account),
+            Param::Int8Array(sequences),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Previous::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
 }
 
 /// `timestamptz`: microseconds since 2000-01-01 UTC.

@@ -147,7 +147,7 @@ pub(super) fn fingerprint(provider: &str, account: &str, pass: &str) -> [u8; 32]
 impl Service {
     pub async fn new(auth: Rc<auth::Service>, encryption_key: &str) -> Result<Self> {
         let key = STANDARD
-            .decode(encryption_key)
+            .decode(encryption_key.replace(['\r', '\n'], ""))
             .ok()
             .and_then(|v| v.try_into().ok())
             .ok_or(Error::Invalid("invalid mail encryption key"))?;
@@ -377,13 +377,14 @@ impl Service {
         self.acquire(scope, "prefetch:").await
     }
     async fn keep_sessions(&self) {
-        let owners: Vec<_> = self
+        let mut owners: Vec<_> = self
             .0
             .owners
             .borrow()
             .iter()
             .map(|(k, s)| (k.clone(), s.clone()))
             .collect();
+        owners.sort_by_key(|(scope, _)| !self.is_active(scope));
         for (scope, s) in owners {
             for slot in &s.slots {
                 if slot.cached.borrow().is_none() || !slot.gate.0.borrow().is_empty() {

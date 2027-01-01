@@ -200,6 +200,7 @@ impl Service {
             order: vec![],
             quota: None,
             backfill: 0,
+            base: None,
         };
         loop {
             let result = match Box::pin(Client::connect(
@@ -237,11 +238,11 @@ impl Service {
                     } else {
                         let _ = rt::timeout(
                             5 * SECOND,
-                            mirror.status(
+                            Box::pin(mirror.status(
                                 "stalled",
                                 "",
                                 "Synchronization made no progress for three minutes.",
-                            ),
+                            )),
                         )
                         .await;
                         Err(Error::Stopped)
@@ -267,7 +268,7 @@ impl Service {
                     "Synchronization is temporarily unavailable. Retrying.",
                 )
             };
-            let _ = mirror.status(phase, "", msg).await;
+            let _ = Box::pin(mirror.status(phase, "", msg)).await;
             let jitter = Duration::from_nanos(
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -288,21 +289,28 @@ impl Mailbox {
     ) -> Result<T> {
         self.s
             .owner_work(&self.owner, async {
-                rt::timeout(30 * SECOND, async {
-                    let m = self.s.ensure(&self.owner).await?;
-                    if m.account != self.account {
-                        return Err(Error::AccountChanged);
-                    }
-                    m.request(&self.actor, &self.tx_id, folders, async {
-                        let mut conn = self.connection().await?;
-                        if !allow_rename {
-                            store::check_rename(&mut *pg::get().await?, &self.owner, &self.account)
-                                .await?;
+                rt::timeout(
+                    30 * SECOND,
+                    Box::pin(async {
+                        let m = self.s.ensure(&self.owner).await?;
+                        if m.account != self.account {
+                            return Err(Error::AccountChanged);
                         }
-                        apply(&mut conn).await
-                    })
-                    .await
-                })
+                        m.request(&self.actor, &self.tx_id, folders, async {
+                            let mut conn = self.connection().await?;
+                            if !allow_rename {
+                                store::check_rename(
+                                    &mut *pg::get().await?,
+                                    &self.owner,
+                                    &self.account,
+                                )
+                                .await?;
+                            }
+                            Box::pin(apply(&mut conn)).await
+                        })
+                        .await
+                    }),
+                )
                 .await?
             })
             .await
@@ -315,6 +323,7 @@ struct Mirror<'a> {
     order: Vec<String>,
     quota: Option<imap::StorageQuota>,
     backfill: usize,
+    base: Option<i64>,
 }
 
 fn folder_fields(d: &mut Doc, f: &FolderInfo) {
@@ -331,7 +340,8 @@ fn unchanged(old: &Doc, f: &FolderInfo) -> bool {
         && number::<u32>(old, "unread") == f.unread
 }
 fn recent(d: &Doc, key: &str, seconds: i64) -> bool {
-    mailbox::date(&d.text(key)).is_some_and(|(t, _)| now_us() / 1_000_000 - t < seconds)
+    Service::parse_timestamp(&d.text(key))
+        .is_ok_and(|t| outbox::now().0 - t.0 < seconds * 1_000_000)
 }
 impl Mirror<'_> {
     async fn commit(&self, actor: &str, tx: &str, changes: &mut [Change]) -> Result<()> {
@@ -506,19 +516,20 @@ impl Mirror<'_> {
         if wire.cond_store() {
             mode.push_str(" + CONDSTORE")
         }
-        self.status("importing", &mode, "").await?;
+        Box::pin(self.status("importing", &mode, "")).await?;
         for (i, name) in self.order.clone().into_iter().enumerate() {
             if !self.folders.contains_key(&name) {
                 continue;
             }
             Box::pin(self.reconcile(wire, &name, &m.actor(&name), "", Work::Full)).await?;
+            m.progress.set(Instant::now());
             if i == 0 {
                 m.ready.set(true);
                 m.changed.notify()
             }
-            self.status("importing", &mode, "").await?;
+            Box::pin(self.status("importing", &mode, "")).await?;
             if m.action() {
-                self.service_request(wire).await?
+                Box::pin(self.service_request(wire)).await?
             }
         }
         if let Ok(q) = wire.quota().await {
@@ -527,8 +538,7 @@ impl Mirror<'_> {
         let mut poll = Instant::now() + 30 * SECOND;
         loop {
             let complete = self.folders.values().all(|d| yes(d, "complete"));
-            self.status(if complete { "live" } else { "importing" }, &mode, "")
-                .await?;
+            Box::pin(self.status(if complete { "live" } else { "importing" }, &mode, "")).await?;
             let wait = poll.saturating_duration_since(Instant::now());
             let wake = m.changed.until(|| m.action());
             let event = if m.action() || wait.is_zero() {
@@ -550,10 +560,10 @@ impl Mirror<'_> {
                 Box::pin(self.reconcile(wire, name, &m.actor(name), "", Work::Event(&event)))
                     .await?;
             } else if m.action() {
-                self.service_request(wire).await?
+                Box::pin(self.service_request(wire)).await?
             } else if Instant::now() >= poll {
                 poll += 30 * SECOND;
-                self.poll(wire).await?
+                Box::pin(self.poll(wire)).await?
             } else if !complete {
                 for _ in 0..self.order.len() {
                     self.backfill %= self.order.len();
@@ -621,6 +631,11 @@ impl Mirror<'_> {
     ) -> Result<()> {
         let (owner, account) = (&self.m.owner, &self.m.account);
         let info = wire.status(name).await?;
+        if self.base.is_none() {
+            let mut base = 0;
+            crate::db::sync::baseline(&mut *pg::get().await?, owner, |r| base = r.value).await?;
+            self.base = Some(base);
+        }
         let old = self.folders.get(name).cloned().unwrap_or_default();
         let validity = number::<u32>(&old, "uidValidity");
         let previous = number::<u32>(&old, "uidNext");
@@ -816,9 +831,7 @@ impl Mirror<'_> {
                 let arrival = inbox && uid >= previous;
                 arrivals |= arrival;
                 let job = if arrival {
-                    store::rule_job(&rules, &d, &stamp(), |s| {
-                        mime::parse_address(s).map_or_else(|_| s.to_string(), |a| a.address)
-                    })?
+                    store::rule_job(&rules, &d, &stamp(), rules::address)?
                 } else {
                     None
                 };
@@ -901,6 +914,30 @@ impl Mirror<'_> {
                 c.document = Some(d)
             }
         }
+        // Go commits a copy. Updates since this monitor started carry the original
+        // sequence and actor in their journal before image, not the current mirror row.
+        let base = self.base.unwrap();
+        let seqs: Vec<i64> = changes
+            .iter()
+            .filter_map(|c| c.before.as_ref())
+            .map(|d| number(d, "syncId"))
+            .filter(|seq| *seq > base)
+            .collect();
+        if !seqs.is_empty() {
+            let mut previous = HashMap::new();
+            for batch in seqs.chunks(1000) {
+                crate::db::sync::previous(&mut *pg::get().await?, owner, account, batch, |r| {
+                    previous.insert(r.seq, (r.version, r.actor.to_owned()));
+                })
+                .await?;
+            }
+            for before in changes.iter_mut().filter_map(|c| c.before.as_mut()) {
+                if let Some((version, actor)) = previous.get(&number::<i64>(before, "syncId")) {
+                    set(before, "syncId", version)?;
+                    before.set("actor", actor);
+                }
+            }
+        }
         self.commit(actor, tx, &mut changes).await?;
         self.folders.insert(name.into(), folder);
         if arrivals && name.eq_ignore_ascii_case("INBOX") {
@@ -978,6 +1015,7 @@ mod tests {
             order: vec![],
             quota: None,
             backfill: 0,
+            base: None,
         }
     }
     #[test]
@@ -1095,6 +1133,14 @@ mod tests {
                 )
             );
             assert!(updates.iter().all(|(_, v)| !v.contains("bodyPlain")));
+            let flag = updates
+                .iter()
+                .map(|(_, v)| Doc::parse(v).unwrap())
+                .find(|d| d.raw("before").is_some())
+                .unwrap();
+            let before = Doc::parse(flag.raw("before").unwrap()).unwrap();
+            assert_eq!(before.text("actor"), "");
+            assert_eq!(before.raw("syncId"), Some("0"));
             assert!(!mailbox.get_email("INBOX", "1").await.unwrap().unread);
             let mut vanished = wire(&[
                 "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n* VANISHED 2:99\r\n",
