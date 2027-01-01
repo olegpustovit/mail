@@ -88,13 +88,6 @@ Only one copy is tracked. The Go → Go → Go cutover control also passed.
   Bcc), subject, reply reference and body. No public image fetch or push delivery:
   the former exercises rejection and the latter tests registration, removal and key persistence.
   Rule retry tests the owner's missing-job response, not five timed failures.
-* JSON object keys and MCP JSON text are sorted; arrays, null vs omitted, mail dates,
-  sync IDs, stable hashes, error text and status codes remain exact. Wall-clock fields
-  are checked for UTC format. Generated keys, tokens, cookies, redirect nonces,
-  issuer ports, link IDs and thread hashes derived from random link generations
-  use placeholders. Security, CORS, content and cookie attributes are kept; Date,
-  framing headers, readiness polling and worker-poll counts are omitted. Binary
-  and static assets and the consent page after replacing its nonce use SHA-256.
 * --cutover uses one DB, ID provider, IMAP state and keys across three processes.
   The candidate reads Go credentials, session, token, body, preferences, push key,
   move and encrypted job; undoes the move, rotates both credentials and tokens,
@@ -108,3 +101,66 @@ Only one copy is tracked. The Go → Go → Go cutover control also passed.
   connections, timed through response body read with nearest-rank p50/p95/p99 in µs.
   Authenticated routes include DB and policy checks. Compare equivalent build profiles
   on the same host; this is not a concurrency or production load test.
+
+## Normalization audit
+
+The reference is a semantic comparison, not a byte capture. The list below explains
+what can change without a diff. The steps apply to responses, not server internals.
+
+1. Record method and path, without query or request data. Also record HTTP MCP
+   method and tool name. Omit readiness and polling requests, ID/IMAP exchanges,
+   process output, transport timing and the stdio initialized notification.
+2. HTTP status is numeric; protocol version and reason phrase are not recorded.
+   Lowercase header names, ignore ordering and retain the last value of duplicate
+   headers except Set-Cookie. Drop Date, Transfer-Encoding, Connection,
+   Content-Length and Keep-Alive. The HTTP client removes chunk framing. Decompress
+   gzip before parsing/hashing; retain Content-Encoding and Vary.
+3. Set-Cookie retains order, names, empty vs nonempty value and attributes, but
+   replaces each nonempty value with <value>. Actual cookies are used for later
+   requests. The harness is not a browser enforcing cookie expiry or scope.
+4. Split Location into a URL without query and a parsed query mapping. This loses
+   parameter order, escaping and blank values. Replace code, state, nonce and
+   code_challenge value lists with one placeholder each except the fixed parity-state.
+   Nonempty HTML redirect bodies become <redirect>. Other HTML is hashed after
+   replacing the hidden consent value. Other text is decoded as UTF-8. Non-text
+   bytes, /sw.js and /manifest.webmanifest are represented by length and SHA-256.
+5. Empty bodies become JSON null (indistinguishable from a literal JSON null body).
+   Parse JSON, each NDJSON line, each stdio reply and any text field starting with
+   a left brace; reserialize objects with sorted keys and compact separators. This
+   loses whitespace, escape spelling, duplicate keys except the last, equivalent
+   number spellings and line endings. Arrays remain ordered; missing object fields
+   remain distinct from null.
+6. HTTP MCP SSE keeps exactly one JSON data line; it omits other SSE fields and
+   comments. The separate sync stream asserts the connected prefix, event framing,
+   consecutive IDs, arrival, byte-identical replay within one run and reset. Only
+   selected events enter the baseline, and only the initial stream records headers
+   (Content-Type, Cache-Control, X-Accel-Buffering).
+7. Recursively replace string fields at, created, sendAt, expires, granted and
+   lastUsed with <time> after checking UTC timestamp shape, except strings starting
+   0001-. This drops actual dates, durations and fractional precision. Message date,
+   syncId, stable keys, digest and transaction receipts remain in the comparison.
+8. Check access_token and refresh_token for 43 base64url characters and publicKey
+   for 87; replace each by a field-specific placeholder. This alone does not check
+   entropy or key validity. Refresh rotation, actual bearer use and public-key
+   persistence are asserted separately.
+9. In other strings, replace matching substrings for the issuer URL, OAuth client ID,
+   session record IDs, link IDs by address, and the four secondary thread hashes
+   derived from the random link scope and fixture Message-IDs. The latter must match
+   the expected derivation to be replaced. All session record IDs use one alias.
+10. SMTP receipts remove dot-stuffing and parse MIME. Keep authenticated user,
+    ordered RCPT addresses, decoded subject, In-Reply-To and stripped preferred
+    body text. Reject Bcc headers. Do not compare raw MIME, MAIL FROM, other headers,
+    boundary choices, encodings, generated IDs, attachment bytes or peripheral parts.
+
+## Limits
+
+The fixture checks the paths above, not every input, error or protocol extension.
+There is no browser rendering, production proxy, public image success, push send,
+external ID provider or real provider behavior. The peer models the command subset
+used here, not general searches, localization, quota, CONDSTORE/QRESYNC, lost MOVE
+replies, disconnect recovery or TLS negative cases. Stdio calls only four tools
+(list_mailboxes, list_folders, get_email and send_email); all 15 run over HTTP.
+There is no long heartbeat/access-expiry run in the runner, timed exhausted rule
+retry, large history/backfill, full snooze lifecycle, crash injection, concurrent
+load, leak soak or production-data migration. A Go-only control does not validate
+candidate interoperability; run both the diff and --cutover with the actual candidate.
