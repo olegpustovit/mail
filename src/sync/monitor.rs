@@ -560,8 +560,12 @@ impl Mirror<'_> {
                 } else {
                     &event.folder
                 };
-                Box::pin(self.reconcile(wire, name, &m.actor(name), "", Work::Event(&event)))
-                    .await?;
+                let work = if event.kind == EventKind::Overflow {
+                    Work::Full
+                } else {
+                    Work::Event(&event)
+                };
+                Box::pin(self.reconcile(wire, name, &m.actor(name), "", work)).await?;
             } else if m.action() {
                 Box::pin(self.service_request(wire)).await?
             } else if Instant::now() >= poll {

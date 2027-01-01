@@ -138,6 +138,7 @@ pub struct Client<W = mote_tls::Tls> {
     idle_rejected: bool,
     selected: FolderInfo,
     events: VecDeque<SyncEvent>,
+    overflow: bool,
 }
 impl Client {
     pub async fn connect(
@@ -223,6 +224,7 @@ impl<W: Wire> Client<W> {
             idle_rejected: false,
             selected: FolderInfo::default(),
             events: VecDeque::new(),
+            overflow: false,
         };
         if greeting.kind != "PREAUTH" {
             let command = format!("LOGIN {} {}", quote(username)?, quote(password)?);
@@ -282,6 +284,7 @@ impl<W: Wire> Client<W> {
             idle_rejected: false,
             selected: FolderInfo::default(),
             events: VecDeque::new(),
+            overflow: false,
         };
         std::mem::replace(self, closed)
     }

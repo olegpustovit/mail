@@ -56,7 +56,7 @@ codegen-units = 1
 
 [profile.shipping]
 inherits = "release"
-opt-level = 3
+opt-level = "s"
 codegen-units = 16
 lto = "fat"
 incremental = true

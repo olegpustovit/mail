@@ -95,6 +95,12 @@ const CHANGED: &str = "account_changed_reload_before_retrying";
 const ACCOUNT_CHANGED: &str = "icloud_account_changed_reload_before_retrying";
 
 pub async fn handle(r: &Req<'_>, c: &mut Ctx, s: &Service) -> Reply {
+    #[cfg(all(feature = "count", debug_assertions))]
+    if r.method == "GET" && r.path == "/debug/allocs" {
+        let res = plain(c, 200, &mote::count::allocations().to_string());
+        secure(c, &res, false);
+        return res;
+    }
     if s.stopped() {
         let res = plain(c, 503, "Mail access unavailable");
         secure(c, &res, false);

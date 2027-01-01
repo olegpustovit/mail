@@ -370,6 +370,32 @@ fn idle_loopback_done_and_poll() {
 }
 
 #[test]
+fn overflow_preserves_queued_events_and_wakes_inbox_once() {
+    test(async {
+        let mut raw = format!("* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n{SELECT}");
+        for uid in 1..=64 {
+            raw.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS ())\r\n"));
+        }
+        raw.push_str(&format!("A1 OK done\r\n{SELECT}* VANISHED 7\r\nA2 OK done\r\n{SELECT}* 1 EXPUNGE\r\nA3 OK done\r\n"));
+        let mut c = sync(&raw).await?;
+        c.select("Archive").await?;
+        c.select("Sent").await?;
+        c.select("Drafts").await?;
+        assert_eq!(c.events.len(), 64);
+        let wake = c.idle_until(Duration::ZERO, pending()).await?.unwrap();
+        assert_eq!(wake.kind, EventKind::Overflow);
+        assert_eq!(wake.folder, "INBOX");
+        for uid in 1..=64 {
+            let event = c.pop_event().unwrap();
+            assert_eq!(event.folder, "Archive", "UID {uid}");
+            assert!(event.has_uid(uid));
+        }
+        assert!(c.pop_event().is_none());
+        Ok(())
+    })
+}
+
+#[test]
 fn qresync_vanished_status_select_idle_and_flags() {
     test(async {
         let mut c=sync(&format!("* PREAUTH [CAPABILITY IMAP4rev1 ENABLE QRESYNC IDLE] ready\r\n* ENABLED QRESYNC\r\nA1 OK enabled\r\n{SELECT}* OK [HIGHESTMODSEQ 789] mod\r\n* VANISHED (EARLIER) 5:7\r\nA2 OK examined\r\n* VANISHED 9:8\r\n* STATUS INBOX (UIDVALIDITY 11)\r\nA3 OK status\r\n* 1 FETCH (FLAGS (\\Seen \\Flagged $MailFlagBit2) MODSEQ (789) UID 1)\r\nA4 OK fetch\r\n{SELECT}A5 OK inbox\r\n+ go\r\n* 12 FETCH (UID 133 FLAGS ())\r\n* 2 EXPUNGE\r\nA6 OK done\r\n")).await?;

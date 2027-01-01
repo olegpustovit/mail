@@ -4,9 +4,12 @@ database = "postgres://postgres:mail@127.0.0.1:36083/mail_dev"
 # The server's architecture, for `mote build`.
 target = "aarch64"
 
-# Budgets for `mote check`. Raise one only with a reason in the commit.
-read_path = "/healthz"
-idle_memory_kb = 256
-allocs_per_read = 0
-binary_kb = 1200
+# Run python3 parity/check.py with a local APP_DATABASE_URL and CREATEDB rights.
+# Measure the real DB read (16–17 allocations), not the static health response.
+read_path = "/healthz/sync"
+allocs_per_read = 20
+# Native x86-64 musl release: 172–176 KiB anonymous after warmup, 10,206 KiB
+# including 2,514 KiB embedded UI. ARM64 shipping uses fat LTO and is smaller.
+idle_memory_kb = 192
+binary_kb = 10752
 rebuild_ms = 1000
