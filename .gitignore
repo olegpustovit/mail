@@ -48,3 +48,5 @@ mail-server
 .envrc
 
 /.release/
+/target/
+/dist/

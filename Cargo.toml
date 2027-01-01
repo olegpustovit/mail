@@ -1,0 +1,53 @@
+[package]
+name = "mail"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# `mote check` builds with this to count allocations.
+count = ["mote/count"]
+
+[dependencies]
+mote = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }
+mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["listen"] }
+mote-tls = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }
+mote-auth = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["tls"] }
+mote-mcp = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }
+
+[dev-dependencies]
+# `mote_pg::test` gives each test a schema of its own.
+mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["test"] }
+
+[workspace]
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+codegen-units = 16
+lto = "off"
+incremental = true
+strip = "symbols"
+
+[profile.release.package.mote]
+opt-level = 3
+codegen-units = 1
+
+[profile.release.package.mote-pg]
+opt-level = 3
+codegen-units = 1
+
+[profile.shipping]
+inherits = "release"
+opt-level = 3
+codegen-units = 16
+lto = "fat"
+incremental = true
+
+[profile.shipping.package.mote]
+codegen-units = 16
+
+[profile.shipping.package.mote-pg]
+codegen-units = 16
