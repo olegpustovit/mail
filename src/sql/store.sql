@@ -39,7 +39,7 @@ SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND ($
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND thread_id=$3 ORDER BY date DESC,key;
 
 -- name: merged_threads(owner, account, roots) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND thread_id=ANY($3) ORDER BY date DESC,key;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",false AS "body_cached!" FROM mail_messages WHERE owner=$1 AND account=$2 AND thread_id=ANY($3) ORDER BY date DESC,key;
 
 -- name: generation(owner, account, folder, validity) -> Message
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 ORDER BY date DESC,key;

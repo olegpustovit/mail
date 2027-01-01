@@ -1200,7 +1200,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         roots: &[&str],
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND thread_id=ANY($3) ORDER BY date DESC,key";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",false AS "body_cached!" FROM mail_messages WHERE owner=$1 AND account=$2 AND thread_id=ANY($3) ORDER BY date DESC,key"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),

@@ -78,6 +78,27 @@ fn journal_recovery_and_threading() {
             .await?;
         assert_eq!(sql::thread(db, "o", "a", &thread, |_| {}).await?, 4);
         assert_eq!(sql::changes(db, "other", "a", 0, |_| panic!()).await?, 0);
+        sql::cache_body(
+            db,
+            &message_key("o", "a", "INBOX", 7, "1"),
+            "o",
+            "a",
+            "private",
+            "html",
+            "[]",
+        )
+        .await?;
+        assert_eq!(
+            sql::merged_threads(db, "o", "a", &[&thread], |r| {
+                assert!(!r.body_cached);
+                let doc = r.metadata().unwrap();
+                for k in ["bodyPlain", "bodyHTML", "inlineImages", "_bodyCached"] {
+                    assert!(doc.raw(k).is_none());
+                }
+            })
+            .await?,
+            4
+        );
         let mut next = email("5");
         next.set("messageId", "<new>");
         next.set("subject", " FW:   Re:   <review>& ");
