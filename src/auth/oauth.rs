@@ -103,11 +103,13 @@ impl Service {
     }
     pub(super) async fn register(&self, r: &Req<'_>, c: &mut Ctx) -> Reply {
         let invalid = |c: &mut Ctx| fail(c, 400, "invalid_client_metadata");
-        if r.body.len() > 16384 {
-            return invalid(c);
-        }
-        let Some(client) = Registration::read(r.body) else {
-            return invalid(c);
+        let client = match read_input(r, c, "invalid_client_metadata", |r| {
+            Registration::read(r.body).ok_or("invalid_client_metadata")
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(res) => return res,
         };
         if !(1..=10).contains(&client.redirects.len())
             || client.name.len() > 100
@@ -193,8 +195,9 @@ impl Service {
         if r.header("Origin") != Some(&self.base_url) {
             return fail(c, 403, "invalid_origin");
         }
-        let Some(form) = Params::form(r) else {
-            return fail(c, 400, "invalid_request");
+        let form = match read_form(r, c).await {
+            Ok(v) => v,
+            Err(res) => return res,
         };
         let Ok(consent) = record(form.get("consent"), "consent").await else {
             return fail(c, 400, "invalid_consent");
@@ -234,8 +237,9 @@ impl Service {
         redirect(r, c, &format!("{target}?{}", params.encode()))
     }
     pub(super) async fn token(&self, r: &Req<'_>, c: &mut Ctx) -> Reply {
-        let Some(f) = Params::form(r) else {
-            return fail(c, 400, "invalid_request");
+        let f = match read_form(r, c).await {
+            Ok(v) => v,
+            Err(res) => return res,
         };
         let (kind, token) = match f.get("grant_type") {
             "authorization_code" => ("code", f.get("code")),

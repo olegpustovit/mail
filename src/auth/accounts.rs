@@ -208,8 +208,17 @@ impl Service {
             if r.header("Origin") != Some(&self.base_url) {
                 return Err(fail(c, 403, "invalid_origin"));
             }
+            let legacy = r.path == "/api/account";
+            if !legacy && r.header("X-Mail-Owner") != Some(owner) {
+                return Err(fail(c, 403, "account_changed_reload_before_retrying"));
+            }
+            let input = if r.method == "DELETE" {
+                None
+            } else {
+                Some(read_input(r, c, "invalid_json", |r| Input::read(r.body, legacy)).await?)
+            };
             let guard = self.editing.acquire(owner).await;
-            self.change(r, c, owner, hooks)
+            self.change(r, c, owner, hooks, input)
                 .await
                 .map(|scope| (scope, guard))
         }))
@@ -238,22 +247,13 @@ impl Service {
         c: &mut Ctx,
         owner: &str,
         hooks: &impl MailboxHooks,
+        input: Option<Input>,
     ) -> Result<String, Reply> {
         let legacy = r.path == "/api/account";
-        if !legacy && r.header("X-Mail-Owner") != Some(owner) {
-            return Err(fail(c, 403, "account_changed_reload_before_retrying"));
-        }
         let address = r.header("X-Mail-Account").unwrap_or("");
         let id = r.header("X-Mail-Mailbox").unwrap_or("");
 
-        let disconnect = r.method == "DELETE";
-        let result = if disconnect {
-            self.delete_mailbox(owner, address, id, legacy).await
-        } else {
-            let mut input = match Input::read(r.body, legacy) {
-                Ok(v) => v,
-                Err(msg) => return Err(fail(c, 400, msg)),
-            };
+        let result = if let Some(mut input) = input {
             let Ok(boxes) = self.mailboxes(owner).await else {
                 return Err(fail(c, 500, "account_unavailable"));
             };
@@ -309,6 +309,8 @@ impl Service {
                 c.header("X-Mail-Account", &input.email)
             }
             result
+        } else {
+            self.delete_mailbox(owner, address, id, legacy).await
         };
         let scope = match result {
             Ok(v) => v,
@@ -331,22 +333,21 @@ struct Input {
 impl Input {
     fn read(body: &[u8], legacy: bool) -> Result<Self, &'static str> {
         let mut input = Self::default();
-        if body.len() > 16384
-            || json::object(body, |k, v| {
-                let field = match k.to_ascii_lowercase().as_str() {
-                    "email" => &mut input.email,
-                    "password" => &mut input.password,
-                    "provider" if !legacy => &mut input.provider,
-                    _ => return false,
-                };
-                match v {
-                    Val::Str(s) => *field = s.into_owned(),
-                    Val::Null => {}
-                    _ => return false,
-                }
-                true
-            })
-            .is_none()
+        if json::object(body, |k, v| {
+            let field = match k.to_ascii_lowercase().as_str() {
+                "email" => &mut input.email,
+                "password" => &mut input.password,
+                "provider" if !legacy => &mut input.provider,
+                _ => return false,
+            };
+            match v {
+                Val::Str(s) => *field = s.into_owned(),
+                Val::Null => {}
+                _ => return false,
+            }
+            true
+        })
+        .is_none()
         {
             return Err("invalid_json");
         }

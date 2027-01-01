@@ -95,9 +95,9 @@ impl Service {
             "/oauth/register" => self.register(r, c).await,
             "/oauth/authorize" => self.authorize(r, c).await,
             "/oauth/token" => self.token(r, c).await,
-            "/oauth/revoke" => match Params::form(r) {
-                None => fail(c, 400, "invalid_request"),
-                Some(f) => {
+            "/oauth/revoke" => match read_form(r, c).await {
+                Err(res) => res,
+                Ok(f) => {
                     if self.revoke(f.get("token")).await.is_err() {
                         fail(c, 500, "revocation_failed")
                     } else {

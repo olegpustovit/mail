@@ -100,21 +100,6 @@ pub async fn handle(r: &Req<'_>, c: &mut Ctx, s: &Service) -> Reply {
         secure(c, &res, false);
         return res;
     }
-    let body;
-    let with_body;
-    let r = if !protected(r.path) && !c.upload.is_empty() {
-        body = match collect(c, MAX_BODY).await {
-            Ok(v) => v,
-            Err(res) => {
-                secure(c, &res, false);
-                return res;
-            }
-        };
-        with_body = r.with_body(&body);
-        &with_body
-    } else {
-        r
-    };
     let mut static_404 = false;
     let res = if protected(r.path) {
         Box::pin(protect(r, c, s)).await
