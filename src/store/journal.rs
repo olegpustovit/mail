@@ -36,8 +36,7 @@ struct Entry {
 }
 
 impl Writer<'_> {
-    /// Keep Go's four durability boundaries: counter, journal, mirror, visibility.
-    /// A failed journal insert can leave a gap; a failed apply must be replayed.
+    /// Reserve IDs with the journal so a failed insert cannot leave a gap.
     pub async fn commit(
         &mut self,
         db: &mut Pg,
@@ -51,9 +50,6 @@ impl Writer<'_> {
         }
         let owner = self.owner;
         recover(db, owner).await?;
-        let mut last = 0;
-        sql::allocate(db, owner, changes.len() as i64, |row| last = row.value).await?;
-        let first = last - changes.len() as i64 + 1;
         let mut from = None;
         if !tx_id.is_empty() {
             sql::relocation(
@@ -85,6 +81,9 @@ impl Writer<'_> {
         }
         let mut entries = Vec::with_capacity(changes.len());
         let mut tx = db.transaction().await?;
+        let mut last = 0;
+        sql::allocate(&mut tx, owner, changes.len() as i64, |row| last = row.value).await?;
+        let first = last - changes.len() as i64 + 1;
         for (i, c) in changes.iter_mut().enumerate() {
             let seq = first + i as i64;
             let id = identity(&[owner, &seq.to_string()]);
@@ -133,25 +132,14 @@ impl Writer<'_> {
                     "status" => "status",
                     "pref" => "preferences",
                     "rename" => "rename",
-                    "rule-job" => {
-                        // The Go journal hides action metadata. The first apply uses
-                        // the full actionRow, whereas crash replay reads the journal.
-                        job = Some(d.json());
-                        let mut public = d.clone();
-                        let mut actions = Doc::array(d.raw("actions").unwrap_or("[]"))?;
-                        for action in &mut actions {
-                            for k in ["key", "rule_id", "condition_hash", "index"] {
-                                action.remove(k);
-                            }
-                        }
-                        public.set_docs("actions", &actions);
-                        data.set_raw("ruleJob", &public.json())?;
-                        "ruleJob"
-                    }
+                    // Replay needs the same action keys and guards as the first apply.
+                    "rule-job" => "ruleJob",
                     _ => return Err(Error::Invalid("unknown mail journal entity")),
                 };
-                if job.is_none() {
-                    data.set_raw(field, &d.json())?;
+                let raw = d.json();
+                data.set_raw(field, &raw)?;
+                if c.entity == "rule-job" {
+                    job = Some(raw);
                 }
             }
             sql::journal(

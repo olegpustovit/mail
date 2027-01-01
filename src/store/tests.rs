@@ -378,6 +378,9 @@ fn rule_apply_pages_and_journal_recovery() {
         assert_eq!(sql::rules_for_rename(db, "o", "a", |_| {}).await?, 501);
         let mut job = [Change::put("rule-job", "job", rule("job"))];
         w.commit(db, "a", "imap", "", &mut job).await?;
+        // Restart after journaling the arrival, before inserting its rule job.
+        db.batch("DELETE FROM mail_rule_jobs WHERE id='job'; UPDATE mail_changelog SET committed=false WHERE entity='rule-job'").await?;
+        recover(db, "o").await?;
         assert_eq!(
             sql::rule(db, "job", "o", "a", |r| assert!(
                 r.actions.0.contains("condition_hash")
@@ -822,6 +825,20 @@ fn move_snooze_activity_and_retry_isolation() {
             .await?,
             1
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn failed_journal_insert_does_not_skip_sync_ids() {
+    run(async |schema, db| {
+        let mut w = write("o").await;
+        assert_eq!(w.acknowledge(db, "a", "web", "first").await?, 1);
+        db.batch("ALTER TABLE mail_changelog ADD CHECK (key <> 'reject')")
+            .await?;
+        assert!(w.acknowledge(db, "a", "web", "reject").await.is_err());
+        let mut restarted = schema.connect().await?;
+        assert_eq!(w.acknowledge(&mut restarted, "a", "web", "retry").await?, 2);
         Ok(())
     });
 }
