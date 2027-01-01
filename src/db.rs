@@ -4636,6 +4636,101 @@ FROM mail_changelog WHERE owner=$1 AND account=$2 AND committed AND seq>$3 ORDER
     }
 }
 
+/// Queries from `src/sql/sync.sql`.
+pub mod sync {
+    use super::*;
+
+    pub struct Known<'a> {
+        pub uid: &'a str,
+    }
+
+    impl<'a> Known<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                uid: super::need(r.text()?, "uid")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"uid\":");
+            json::str(out, self.uid.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn known(
+        db: &mut Pg,
+        owner: &str,
+        account: &str,
+        folder: &str,
+        validity: i64,
+        mut row: impl FnMut(Known<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT uid FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4";
+        let params = [
+            Param::Text(owner),
+            Param::Text(account),
+            Param::Text(folder),
+            Param::Int8(validity),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Known::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct Metadata<'a> {
+        pub data: Json<'a>,
+    }
+
+    impl<'a> Metadata<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                data: super::need(r.jsonb()?.map(Json), "data")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"data\":");
+            out.extend_from_slice(self.data.0.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn metadata(
+        db: &mut Pg,
+        owner: &str,
+        account: &str,
+        keys: &[&str],
+        mut row: impl FnMut(Metadata<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!" FROM mail_messages WHERE owner=$1 AND account=$2 AND key=ANY($3)"#;
+        let params = [
+            Param::Text(owner),
+            Param::Text(account),
+            Param::TextArray(keys),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Metadata::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+}
+
 /// `timestamptz`: microseconds since 2000-01-01 UTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Timestamp(pub i64);

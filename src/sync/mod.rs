@@ -1,13 +1,53 @@
 //! Hosted mailbox service. Construct once per mote loop after store::start.
 use crate::{auth, imap, mime, smtp, store};
+use mote::rt;
 use mote_pg as pg;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
+    future::poll_fn,
+    task::{Poll, Waker},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use std::{
     fmt,
     ops::{Deref, DerefMut},
     rc::Rc,
     sync::Arc,
 };
-use store::{Doc, Timestamp};
+use store::{Change, Doc, Timestamp, sql};
+mod mailbox;
+mod monitor;
+mod moves;
+mod outbox;
+mod prefetch;
+mod push;
+mod renames;
+mod rules;
+mod session;
+use monitor::Monitor;
+use session::{Signal, Slot, State};
+const SECOND: Duration = Duration::from_secs(1);
+fn now_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as i64
+}
+fn stamp() -> String {
+    let mut b = vec![];
+    mote::json::rfc3339(&mut b, now_us());
+    String::from_utf8(b).unwrap()
+}
+fn number<T: std::str::FromStr + Default>(d: &Doc, k: &str) -> T {
+    d.raw(k).and_then(|v| v.parse().ok()).unwrap_or_default()
+}
+fn yes(d: &Doc, k: &str) -> bool {
+    d.raw(k) == Some("true")
+}
+fn set(d: &mut Doc, k: &str, v: impl ToString) -> Result<()> {
+    Ok(d.set_raw(k, &v.to_string())?)
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
@@ -72,6 +112,15 @@ pub struct Service(Rc<Inner>);
 struct Inner {
     auth: Rc<auth::Service>,
     key: [u8; 32],
+    owners: RefCell<HashMap<String, Rc<State>>>,
+    push: RefCell<Option<String>>,
+    jobs: Signal,
+    stopping: Signal,
+    stopped: Cell<bool>,
+    tasks: Cell<usize>,
+    drain: Signal,
+    prefetch: RefCell<VecDeque<(String, String)>>,
+    queued: Signal,
 }
 #[derive(Clone)]
 pub struct Mailbox {
@@ -86,19 +135,23 @@ pub struct Connection {
     pub sender: smtp::Client,
     pub address: String,
 }
-pub struct Lease(Connection);
+pub struct Lease {
+    connection: Option<Box<Connection>>,
+    _permit: session::Permit,
+    slot: Rc<Slot>,
+}
 impl Deref for Lease {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        &self.0
+        self.connection.as_deref().unwrap()
     }
 }
 impl DerefMut for Lease {
     fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.0
+        self.connection.as_deref_mut().unwrap()
     }
 }
-pub struct Watch;
+pub struct Watch(Rc<State>);
 pub struct SyncHealth {
     pub last_progress_age_sec: i64,
     pub phase: String,
@@ -110,6 +163,7 @@ pub struct Bootstrap {
     pub messages: Vec<Doc>,
     pub status: Doc,
 }
+#[derive(Default)]
 pub struct SearchPage {
     pub messages: Vec<Doc>,
     pub cursor: i64,
@@ -127,98 +181,78 @@ impl auth::MailboxHooks for Service {
         self.invalidate(scope, disconnect).await.is_ok()
     }
 }
-#[allow(unused_variables)]
+
+// Bound aggregate responses even if a thread or history page contains many large cached bodies.
+#[derive(Default)]
+struct Rows {
+    docs: Vec<Doc>,
+    bytes: usize,
+    error: Option<Error>,
+}
+impl Rows {
+    fn add(&mut self, raw: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        self.bytes += raw.len();
+        if self.bytes > 128 << 20 {
+            self.error = Some(Error::Invalid("mail page too large"));
+            return;
+        }
+        match Doc::parse(raw) {
+            Ok(mut d) => {
+                for key in ["bodyPlain", "bodyHTML", "inlineImages"] {
+                    if matches!(d.raw(key), Some("null" | "{}" | "\"\"")) {
+                        d.remove(key)
+                    }
+                }
+                self.docs.push(d)
+            }
+            Err(e) => self.error = Some(e.into()),
+        }
+    }
+    fn finish(self) -> Result<Vec<Doc>> {
+        if let Some(e) = self.error {
+            Err(e)
+        } else {
+            Ok(self.docs)
+        }
+    }
+}
+fn bare_address(v: &str) -> bool {
+    mime::parse_address(v).is_ok_and(|a| a.address == v)
+}
 impl Service {
-    pub async fn new(auth: Rc<auth::Service>, encryption_key: &str) -> Result<Self> {
-        todo!()
-    }
-    pub fn auth(&self) -> &auth::Service {
-        &self.0.auth
-    }
-    pub fn key(&self) -> &[u8; 32] {
-        &self.0.key
-    }
-    pub fn configure_push(&self, subject: &str) {
-        todo!()
-    }
-    pub fn push_subject(&self) -> String {
-        todo!()
-    }
-    pub fn wake_jobs(&self) {
-        todo!()
-    }
-    pub fn is_active(&self, scope: &str) -> bool {
-        todo!()
-    }
-    pub fn watch(&self, scope: &str) -> Result<Watch> {
-        todo!()
-    }
-    pub fn changed(&self, scope: &str) -> Arc<mote::rt::Topic> {
-        store::changed(scope)
-    }
-    pub fn stopped(&self) -> bool {
-        todo!()
-    }
-    pub async fn start(&self, scope: &str) -> Result<()> {
-        todo!()
-    }
-    pub async fn close(&self) -> Result<()> {
-        todo!()
-    }
-    pub async fn validate(
-        &self,
-        scope: &str,
-        provider: &str,
-        address: &str,
-        password: &str,
-    ) -> Result<()> {
-        todo!()
-    }
-    pub async fn invalidate(&self, scope: &str, disconnect: bool) -> Result<()> {
-        todo!()
-    }
-    pub async fn account(&self, scope: &str) -> Result<String> {
-        todo!()
-    }
-    pub async fn mailbox(&self, scope: &str, actor: &str) -> Result<Mailbox> {
-        todo!()
-    }
-    pub async fn acquire(&self, scope: &str, actor: &str) -> Result<Lease> {
-        todo!()
-    }
-    pub async fn acquire_bulk(&self, scope: &str) -> Result<Lease> {
-        todo!()
-    }
-    pub async fn owner_work<T>(
-        &self,
-        scope: &str,
-        work: impl Future<Output = Result<T>>,
-    ) -> Result<T> {
-        todo!()
-    }
-    pub async fn refresh(
-        &self,
-        scope: &str,
-        actor: &str,
-        tx_id: &str,
-        folders: &[&str],
-    ) -> Result<()> {
-        todo!()
-    }
-    pub async fn wait_ready(&self, scope: &str) -> Result<()> {
-        todo!()
-    }
     pub async fn sync_health(&self) -> Result<SyncHealth> {
-        todo!()
+        let mut h = None;
+        sql::health(&mut *pg::get().await?, |r| {
+            h = Some(SyncHealth {
+                last_progress_age_sec: r.last_progress_age_sec,
+                phase: r.phase.into(),
+                reconnects_1h: r.reconnects_1h,
+            })
+        })
+        .await?;
+        h.ok_or(store::Error::Missing.into())
     }
     pub async fn folders(&self, scope: &str, account: &str) -> Result<Vec<Doc>> {
-        todo!()
+        let mut rows = Rows::default();
+        sql::folders(&mut *pg::get().await?, scope, account, |r| {
+            rows.add(r.data.0)
+        })
+        .await?;
+        rows.finish()
     }
     pub async fn status(&self, scope: &str, account: &str) -> Result<Doc> {
-        todo!()
+        let mut v = Err(store::Error::Missing);
+        sql::status(&mut *pg::get().await?, scope, account, |r| {
+            v = Doc::parse(r.data.0)
+        })
+        .await?;
+        Ok(v?)
     }
     pub async fn cursor(&self, scope: &str, account: &str) -> Result<i64> {
-        todo!()
+        Ok(store::cursor(&mut *pg::get().await?, scope, account).await?)
     }
     pub async fn transaction_committed(
         &self,
@@ -226,10 +260,32 @@ impl Service {
         account: &str,
         tx_id: &str,
     ) -> Result<i64> {
-        todo!()
+        let mut seq = 0;
+        sql::acknowledged(&mut *pg::get().await?, scope, account, tx_id, |r| {
+            seq = r.seq
+        })
+        .await?;
+        Ok(seq)
     }
     pub async fn bootstrap(&self, scope: &str, account: &str) -> Result<Bootstrap> {
-        todo!()
+        let mut folders = Rows::default();
+        let mut messages = Rows::default();
+        let mut status = Err(store::Error::Missing);
+        let cursor = store::bootstrap(
+            &mut *pg::get().await?,
+            scope,
+            account,
+            |r| folders.add(r.data.0),
+            |r| messages.add(r.data.0),
+            |r| status = Doc::parse(r.data.0),
+        )
+        .await?;
+        Ok(Bootstrap {
+            cursor,
+            folders: folders.finish()?,
+            messages: messages.finish()?,
+            status: status?,
+        })
     }
     pub async fn history(
         &self,
@@ -238,10 +294,20 @@ impl Service {
         before: Option<Timestamp>,
         key: &str,
     ) -> Result<Vec<Doc>> {
-        todo!()
+        let mut rows = Rows::default();
+        sql::history(&mut *pg::get().await?, scope, account, before, key, |r| {
+            rows.add(r.data.0)
+        })
+        .await?;
+        rows.finish()
     }
     pub async fn history_missing(&self, scope: &str, account: &str, cursor: i64) -> Result<bool> {
-        todo!()
+        let mut missing = false;
+        sql::history_missing(&mut *pg::get().await?, scope, account, cursor, |r| {
+            missing = r.missing
+        })
+        .await?;
+        Ok(missing)
     }
     pub async fn changes(
         &self,
@@ -249,28 +315,76 @@ impl Service {
         account: &str,
         cursor: i64,
     ) -> Result<Vec<(i64, String)>> {
-        todo!()
+        let mut rows = vec![];
+        sql::changes(&mut *pg::get().await?, scope, account, cursor, |r| {
+            rows.push(r.public_json().map(|s| (r.seq, s)))
+        })
+        .await?;
+        Ok(rows.into_iter().collect::<store::Result<_>>()?)
     }
     pub async fn thread(&self, scope: &str, account: &str, id: &str) -> Result<Vec<Doc>> {
-        todo!()
+        let mut rows = Rows::default();
+        sql::thread(&mut *pg::get().await?, scope, account, id, |r| {
+            rows.add(r.data.0)
+        })
+        .await?;
+        rows.finish()
     }
     pub async fn activity(&self, scope: &str, account: &str) -> Result<Vec<String>> {
-        todo!()
-    }
-    pub async fn undo_activity(&self, scope: &str, account: &str, sequence: i64) -> Result<()> {
-        todo!()
+        let mut rows = vec![];
+        store::activity(&mut *pg::get().await?, scope, account, |r| {
+            rows.push(r.public_json())
+        })
+        .await?;
+        Ok(rows.into_iter().collect::<store::Result<_>>()?)
     }
     pub async fn preferences(&self, scope: &str) -> Result<Doc> {
-        todo!()
+        Ok(store::preferences(&mut *pg::get().await?, scope).await?)
     }
     pub async fn save_preferences(&self, scope: &str, prefs: Doc) -> Result<()> {
-        todo!()
+        let mut w = store::write(scope).await;
+        let account = self.account(scope).await?;
+        w.save_preferences(&mut *pg::get().await?, &account, prefs, bare_address)
+            .await?;
+        Ok(())
     }
     pub async fn patch_preferences(&self, scope: &str, patch: &Doc) -> Result<()> {
-        todo!()
+        let mut w = store::write(scope).await;
+        let account = self.account(scope).await?;
+        w.patch_preferences(&mut *pg::get().await?, &account, patch, bare_address)
+            .await?;
+        Ok(())
     }
     pub async fn sender_identity(&self, scope: &str, requested: &str) -> Result<String> {
-        todo!()
+        let account = self.account(scope).await?;
+        let prefs = self.preferences(scope).await?;
+        let requested = if requested.is_empty() {
+            &account
+        } else {
+            requested
+        };
+        let address = mime::parse_address(requested)?.address;
+        if let Some(raw) = prefs.raw("identities").filter(|s| *s != "null") {
+            for identity in Doc::array(raw)? {
+                let email = identity.text("address");
+                if email.eq_ignore_ascii_case(&address) {
+                    let name = identity.text("name");
+                    return Ok(if name.is_empty() {
+                        format!("<{email}>")
+                    } else {
+                        format!(
+                            "\"{}\" <{email}>",
+                            name.replace('\\', "\\\\").replace('"', "\\\"")
+                        )
+                    });
+                }
+            }
+        }
+        if account.eq_ignore_ascii_case(&address) {
+            Ok(account)
+        } else {
+            Err(Error::Invalid("sender is not a configured identity"))
+        }
     }
     pub async fn mirror_search(
         &self,
@@ -281,114 +395,21 @@ impl Service {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<Doc>, i64)> {
-        todo!()
-    }
-    pub async fn remote_search(
-        &self,
-        scope: &str,
-        account: &str,
-        query: &str,
-        next: &str,
-    ) -> Result<SearchPage> {
-        todo!()
-    }
-}
-#[allow(unused_variables)]
-impl Connection {
-    pub async fn send(&mut self, mail: smtp::Outgoing) -> Result<()> {
-        todo!()
-    }
-}
-#[allow(unused_variables)]
-impl Mailbox {
-    pub fn address(&self) -> &str {
-        &self.account
-    }
-    pub fn transaction(mut self, tx: &str) -> Self {
-        self.tx_id = tx.into();
-        self
-    }
-    pub async fn change<T>(
-        &self,
-        folders: &[&str],
-        allow_rename: bool,
-        apply: impl AsyncFnOnce(&mut Connection) -> Result<T>,
-    ) -> Result<T> {
-        todo!()
-    }
-    pub async fn list_folders(&self) -> Result<Vec<String>> {
-        todo!()
-    }
-    pub async fn uid_validity(&self, folder: &str) -> Result<u32> {
-        todo!()
-    }
-    pub async fn search_emails(
-        &self,
-        folder: &str,
-        query: &str,
-        filters: &imap::EmailFilters,
-    ) -> Result<(Vec<imap::Email>, usize)> {
-        todo!()
-    }
-    pub async fn count_emails(&self, folder: &str, filters: &imap::EmailFilters) -> Result<usize> {
-        todo!()
-    }
-    pub async fn cached_email(
-        &self,
-        folder: &str,
-        id: &str,
-        validity: u32,
-    ) -> Result<Option<imap::Email>> {
-        todo!()
-    }
-    pub async fn get_email(&self, folder: &str, id: &str) -> Result<imap::Email> {
-        todo!()
-    }
-    pub async fn get_attachment(
-        &self,
-        folder: &str,
-        id: &str,
-        filename: &str,
-    ) -> Result<mime::Attachment> {
-        todo!()
-    }
-    pub async fn mark_read(&self, folder: &str, id: &str, read: bool) -> Result<()> {
-        todo!()
-    }
-    pub async fn flag_email(&self, folder: &str, id: &str, kind: &str, color: &str) -> Result<()> {
-        todo!()
-    }
-    pub async fn move_email(&self, from: &str, to: &str, id: &str) -> Result<()> {
-        todo!()
-    }
-    pub async fn delete_email(&self, folder: &str, id: &str, permanent: bool) -> Result<()> {
-        todo!()
-    }
-    pub async fn create_folder(&self, name: &str, parent: &str) -> Result<()> {
-        todo!()
-    }
-    pub async fn delete_folder(&self, name: &str, force: bool) -> Result<(bool, usize)> {
-        todo!()
-    }
-    pub async fn save_draft(
-        &self,
-        from: &str,
-        to: &[String],
-        subject: &str,
-        body: &str,
-        opts: imap::DraftOptions,
-    ) -> Result<String> {
-        todo!()
-    }
-    pub async fn send_email(&self, mail: smtp::Outgoing) -> Result<()> {
-        todo!()
-    }
-    pub async fn reply_to_email(
-        &self,
-        original: &imap::Email,
-        all: bool,
-        mail: smtp::Outgoing,
-    ) -> Result<()> {
-        todo!()
+        self.wait_ready(scope).await?;
+        let mut rows = Rows::default();
+        let count = store::mirror_search(
+            &mut *pg::get().await?,
+            scope,
+            account,
+            store::Search {
+                folder,
+                query,
+                limit: limit.clamp(1, 2000),
+                offset: offset.max(0),
+            },
+            |r| rows.add(r.data.0),
+        )
+        .await?;
+        Ok((rows.finish()?, count))
     }
 }
