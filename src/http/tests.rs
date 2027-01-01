@@ -104,6 +104,12 @@ fn production_routes_and_browser_binding() {
                 .await
                 .unwrap()
         });
+        #[cfg(all(feature = "count", debug_assertions))]
+        {
+            let response = request(addr, "GET", "/debug/allocs", "", 200).await;
+            let (_, count) = response.split_once("\r\n\r\n").unwrap();
+            assert!(count.trim().parse::<u64>().is_ok());
+        }
         for (path, status) in [
             ("/", 200),
             ("/healthz", 200),
