@@ -108,3 +108,78 @@ fn sync_metadata() {
     assert_eq!(info.list_id, "Notes <notes.test>");
     assert!(!sync_headers(b"Content-Type: multipart/alternative\r\n\r\n").has_attachments);
 }
+
+#[test]
+fn partial_mime_snippet() {
+    for (header, body, want) in [
+        (
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "SGVsbG8gd29ybGQ=",
+            "Hello world",
+        ),
+        (
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<style>hide-me</style><p>Hello <b>world</b></p>",
+            "Hello world",
+        ),
+        (
+            "Content-Type: multipart/alternative; boundary=boundary\r\n\r\n",
+            "--boundary\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPartial preview without a closing MIME boundary",
+            "Partial preview without a closing MIME boundary",
+        ),
+    ] {
+        assert_eq!(sync_snippet(header.as_bytes(), body.as_bytes()), want);
+    }
+}
+
+#[test]
+fn rich_message_and_binary_attachment_round_trip() {
+    let file = Attachment {
+        filename: "résumé.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        content: vec![0, 1, 255, 13, 10, 0],
+    };
+    let body = "<p>Hello &amp; <b>world</b></p><script>hidden</script>";
+    let subject = "Привіт 🌍".repeat(16);
+    let raw = encode(
+        &[("Subject", &subject), ("Bcc", "draft@example.com")],
+        body,
+        true,
+        std::slice::from_ref(&file),
+    )
+    .unwrap();
+    assert!(raw.split(|&v| v == b'\n').all(|line| line.len() <= 999));
+    let parsed = parse(&raw).unwrap();
+    assert_eq!(parsed.subject, subject);
+    assert_eq!(parsed.bcc, ["draft@example.com"]);
+    assert_eq!(parsed.body_plain, "Hello & world\r\n\r\n");
+    assert_eq!(parsed.body_html, body);
+    assert_eq!(parsed.attachments, [file]);
+    assert!(parsed.date.is_some());
+}
+
+#[test]
+fn attachment_and_header_bounds() {
+    for (name, kind, n) in [
+        ("../escape", "text/plain", 0),
+        ("safe", "bad type", 0),
+        ("safe", "text/plain", MAX_ATTACHMENTS + 1),
+        ("safe", "application/pdf\r\nBcc: other@x", 0),
+        ("a\0.txt", "text/plain", 0),
+    ] {
+        let file = Attachment {
+            filename: name.into(),
+            mime_type: kind.into(),
+            content: vec![0; n],
+        };
+        assert!(validate_attachments(&[file]).is_err());
+    }
+    assert!(validate_attachments(&vec![Attachment::default(); 31]).is_err());
+    for (key, value) in [
+        ("Subject", "test\r\nBcc: other@mail"),
+        ("To\r\nFrom", "other@mail"),
+        ("References", "<victim>\n"),
+    ] {
+        assert!(encode(&[(key, value)], "", false, &[]).is_err());
+    }
+}

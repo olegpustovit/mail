@@ -1,8 +1,11 @@
 //! MIME shared by IMAP, drafts and SMTP. Run full-message work on rt::blocking.
 use std::{collections::HashMap, fmt};
 
+mod encode;
+mod html;
 use charset::Charset;
 pub use data_encoding::{BASE64, BASE64_NOPAD};
+pub use encode::{MAX_ATTACHMENTS, encode, encoded_word, uuid, validate_attachments};
 use mailparse::{DispositionType, MailAddr, MailHeader, MailHeaderMap, body::Body};
 
 pub const MAX_MESSAGE_SIZE: usize = 20 << 20;
@@ -18,6 +21,7 @@ pub enum Error {
     Charset(String),
     Encoding(String),
     Address,
+    Invalid(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -33,6 +37,7 @@ impl fmt::Display for Error {
                 write!(f, "unknown charset: charset {name:?}: unsupported charset")
             }
             Self::Encoding(name) => write!(f, "encoding error: unhandled encoding {name:?}"),
+            Self::Invalid(msg) => f.write_str(msg),
             Self::Address => f.write_str("mail: invalid address"),
         }
     }
@@ -403,6 +408,31 @@ pub fn parse(raw: &[u8]) -> Result<Message, Error> {
         snippet.to_owned()
     };
     Ok(message)
+}
+
+pub fn sync_snippet(header: &[u8], body: &[u8]) -> String {
+    let Ok((h, _)) = headers(header) else {
+        return String::new();
+    };
+    let mut reader = Reader {
+        message: Message::default(),
+        partial: true,
+        parts: 0,
+        got_plain: false,
+    };
+    // FETCH BODY.PEEK[TEXT]<0.512> can end mid-transfer or mid-boundary.
+    let _ = reader.part(&h, &body[..body.len().min(2048)], 0);
+    let text = if reader.got_plain {
+        reader.message.body_plain
+    } else {
+        html::preview(&reader.message.body_html)
+    };
+    let mut snippet = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if snippet.chars().count() > 200 {
+        snippet.truncate(snippet.char_indices().nth(197).unwrap().0);
+        snippet.push('…');
+    }
+    snippet
 }
 
 #[cfg(test)]
