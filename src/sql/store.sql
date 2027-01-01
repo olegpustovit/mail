@@ -309,7 +309,7 @@ FROM mail_push_devices WHERE owner=$1 AND account=$2;
 SELECT id, owner, account, session, name, zone, payload, "cursor", next_attempt, error
 FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20;
 
--- name: reschedule(id, owner, account, until)
+-- name: reschedule(id, owner, account, until?)
 UPDATE mail_moves SET until=$4,next_attempt=$4 WHERE id=$1 AND owner=$2 AND account=$3 AND state='snoozed' RETURNING id;
 
 -- name: wake(id, owner, account, target, undo)
@@ -540,3 +540,6 @@ UPDATE mail_moves SET from_folder=$4,target=$5,cur_folder=$6,return_target=$7 WH
 SELECT seq, key, at, coalesce(data->'arrival'='true'::jsonb,false) AS "arrival!",
     coalesce(jsonb_typeof(data->'message')='object',false) AS "message!"
 FROM mail_changelog WHERE owner=$1 AND account=$2 AND committed AND seq>$3 ORDER BY seq LIMIT 1000;
+
+-- name: zone_clock(zone)
+SELECT to_char(now() AT TIME ZONE name,'HH24:MI') AS "clock!" FROM pg_timezone_names WHERE name=$1;

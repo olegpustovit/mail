@@ -3408,7 +3408,7 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         id: &str,
         owner: &str,
         account: &str,
-        until: Timestamp,
+        until: Option<Timestamp>,
         mut row: impl FnMut(Reschedule<'_>),
     ) -> Result<u32, Error> {
         static SQL: &str = r"UPDATE mail_moves SET until=$4,next_attempt=$4 WHERE id=$1 AND owner=$2 AND account=$3 AND state='snoozed' RETURNING id";
@@ -3416,7 +3416,7 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
             Param::Text(id),
             Param::Text(owner),
             Param::Text(account),
-            Param::TimestampTz(until.0),
+            until.map_or(Param::Null, |v| Param::TimestampTz(v.0)),
         ];
         let mut failed = Ok(());
         let rows = db
@@ -4627,6 +4627,44 @@ FROM mail_changelog WHERE owner=$1 AND account=$2 AND committed AND seq>$3 ORDER
         let mut failed = Ok(());
         let rows = db
             .query(SQL, &params, |r| match PushWindow::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub struct ZoneClock<'a> {
+        pub clock: &'a str,
+    }
+
+    impl<'a> ZoneClock<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                clock: super::need(r.text()?, "clock")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"clock\":");
+            json::str(out, self.clock.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn zone_clock(
+        db: &mut Pg,
+        zone: &str,
+        mut row: impl FnMut(ZoneClock<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT to_char(now() AT TIME ZONE name,'HH24:MI') AS "clock!" FROM pg_timezone_names WHERE name=$1"#;
+        let params = [Param::Text(zone)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match ZoneClock::read(r) {
                 Ok(read) => row(read),
                 Err(e) => failed = Err(e),
             })

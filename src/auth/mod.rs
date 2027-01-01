@@ -125,7 +125,7 @@ fn cipher(key: &[u8; 32]) -> aead::LessSafeKey {
     aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("32 byte key"))
 }
 // Go cipher.AEAD.Seal(nonce, nonce, ...): 12-byte nonce, ciphertext, tag; no version byte.
-fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Vec<u8> {
     let nonce = random_bytes();
     let mut bytes = nonce.to_vec();
     bytes.extend_from_slice(plain);
@@ -139,7 +139,7 @@ fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Vec<u8> {
     bytes.extend_from_slice(tag.as_ref());
     bytes
 }
-fn open<'a>(key: &[u8; 32], aad: &[u8], bytes: &'a mut [u8]) -> Option<&'a [u8]> {
+pub(crate) fn open<'a>(key: &[u8; 32], aad: &[u8], bytes: &'a mut [u8]) -> Option<&'a [u8]> {
     let (nonce, data) = bytes.split_first_chunk_mut::<12>()?;
     Some(
         cipher(key)
