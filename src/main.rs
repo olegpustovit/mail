@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-mod auth;
+pub mod auth;
+mod db;
 mod imap;
 mod mime;
 mod store;
