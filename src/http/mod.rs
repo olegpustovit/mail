@@ -95,6 +95,11 @@ const CHANGED: &str = "account_changed_reload_before_retrying";
 const ACCOUNT_CHANGED: &str = "icloud_account_changed_reload_before_retrying";
 
 pub async fn handle(r: &Req<'_>, c: &mut Ctx, s: &Service) -> Reply {
+    if s.stopped() {
+        let res = plain(c, 503, "Mail access unavailable");
+        secure(c, &res, false);
+        return res;
+    }
     let body;
     let with_body;
     let r = if !protected(r.path) && !c.upload.is_empty() {
@@ -250,6 +255,12 @@ async fn protect(r: &Req<'_>, c: &mut Ctx, s: &Service) -> Reply {
             );
         }
     };
+    // MCP materializes an SSE event in c.out. Keep slow event and large JSON writes guarded too.
+    if matches!(res.body, Body::Out) && (res.ctype == "text/event-stream" || c.out.len() > 64 << 10)
+    {
+        let data = std::mem::take(&mut c.out);
+        res.body = mail::sized(c, data);
+    }
     if let Body::Stream(stream) = res.body {
         let service = s.clone();
         res.body = Body::Stream(Box::pin(async move {

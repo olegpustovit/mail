@@ -52,9 +52,21 @@ fn main() -> io::Result<()> {
 }
 
 async fn serve(url: &str, addr: String) -> Result<(), Box<dyn std::error::Error>> {
+    let key = env::var("MAIL_ENCRYPTION_KEY")
+        .unwrap_or_default()
+        .replace(['\n', '\r'], "");
+    let mut auth = auth::Service::new(
+        env::var("MAIL_BASE_URL")
+            .unwrap_or_default()
+            .trim_end_matches('/'),
+        &key,
+    )?;
+    let identity = auth::IdentityConfig::from_env()?;
     rt::timeout(Duration::from_secs(20), store::start(url)).await??;
-    let auth = Rc::new(rt::timeout(Duration::from_secs(20), auth::Service::from_env()).await??);
-    let state = sync::Service::new(auth.clone(), &env::var("MAIL_ENCRYPTION_KEY")?).await?;
+    rt::timeout(Duration::from_secs(20), auth.start(identity)).await??;
+    let auth = Rc::new(auth);
+    let state = sync::Service::new(auth.clone(), &key).await?;
+    drop(key);
     for scope in auth.connected_owners().await? {
         if auth::allowed(auth::mailbox_owner(&scope)) && state.start(&scope).await.is_err() {
             log::event("warn", "resume connected mailbox", &[])
@@ -62,15 +74,35 @@ async fn serve(url: &str, addr: String) -> Result<(), Box<dyn std::error::Error>
     }
     state.configure_push(&auth.base_url);
     let listener = rt::blocking(move || TcpListener::bind(addr)).await??;
+    let active = Rc::new(mote::task::State::new(0usize));
+    let requests = active.clone();
     let service = state.clone();
     let handler = Box::leak(Box::new(
         async move |r: &mote::http::Req<'_>, c: &mut mote::http::Ctx| {
-            http::handle(r, c, &service).await
+            let guard = InFlight(requests.clone());
+            guard.0.change(|n| *n += 1);
+            let mut response = http::handle(r, c, &service).await;
+            if let mote::http::Body::Stream(body) = response.body {
+                response.body = mote::http::Body::Stream(Box::pin(async move {
+                    let _guard = guard;
+                    body.await
+                }));
+            }
+            response
         },
     ));
     let _live = rt::live();
     log::event("info", "mail server listening", &[]);
     let result = upload::serve_on(listener, upload::Limits::default(), http::take, handler).await;
+    // serve_on stops accepting before it finishes running handlers and their response bodies.
+    active.wait(|n| (*n == 0).then_some(())).await;
     state.close().await?;
     Ok(result?)
+}
+
+struct InFlight(Rc<mote::task::State<usize>>);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.change(|n| *n -= 1)
+    }
 }

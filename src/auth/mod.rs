@@ -174,13 +174,9 @@ impl Service {
             limit: Mutex::new((Instant::now(), 0)),
         })
     }
-    /// Call once after configuring and migrating the shared mote_pg pool.
-    pub async fn from_env() -> Result<Self, Error> {
-        let mut service = Self::new(
-            env("MAIL_BASE_URL").trim_end_matches('/'),
-            &env("MAIL_ENCRYPTION_KEY"),
-        )?;
-        service.enable_identity(IdentityConfig::from_env()?).await?;
+    /// Call after configuring and migrating the shared mote_pg pool.
+    pub(crate) async fn start(&mut self, identity: IdentityConfig) -> Result<(), Error> {
+        self.enable_identity(identity).await?;
         rt::spawn(async {
             while !rt::draining() {
                 rt::sleep(Duration::from_secs(60)).await;
@@ -192,7 +188,7 @@ impl Service {
                 }
             }
         });
-        Ok(service)
+        Ok(())
     }
     pub async fn session(&self, r: &Req<'_>) -> Result<String, Error> {
         let token = session_cookie(r).ok_or(Error::Unauthorized)?;

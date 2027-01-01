@@ -2,18 +2,21 @@ use super::*;
 use input::{document, invalid, number, valid_folder, valid_message};
 use std::io::Write;
 
-fn binary(c: &Ctx, ctype: &'static str, data: Vec<u8>) -> Reply {
+pub(super) fn sized(c: &Ctx, data: Vec<u8>) -> Body {
     let out = c.stream_sized(data.len() as u64);
+    Body::Stream(Box::pin(async move {
+        for chunk in data.chunks(64 << 10) {
+            out.send(chunk).await?
+        }
+        Ok(())
+    }))
+}
+fn binary(c: &Ctx, ctype: &'static str, data: Vec<u8>) -> Reply {
     Reply {
         status: 200,
         ctype,
         extra: "",
-        body: Body::Stream(Box::pin(async move {
-            for chunk in data.chunks(64 << 10) {
-                out.send(chunk).await?
-            }
-            Ok(())
-        })),
+        body: sized(c, data),
     }
 }
 pub(super) async fn remote(c: &mut Ctx, body: &[u8]) -> Result<Reply> {
