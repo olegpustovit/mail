@@ -151,10 +151,14 @@ impl Client {
         password: &str,
         mode: Mode,
     ) -> Result<Self> {
-        let conn = rt::timeout(
-            Duration::from_secs(30),
-            mote_tls::Tls::connect(provider.host(), 993),
-        )
+        let conn = rt::timeout(Duration::from_secs(30), async {
+            #[cfg(all(feature = "parity", debug_assertions))]
+            if let Some(test) = crate::config::test_mail() {
+                let io = rt::Io::connect(test.imap).await?;
+                return mote_tls::Tls::over_test_ca(io, provider.host(), &test.ca).await;
+            }
+            mote_tls::Tls::connect(provider.host(), 993).await
+        })
         .await
         .and_then(|r| r)
         .map_err(|e| {
@@ -272,6 +276,22 @@ impl<W: Wire> Client<W> {
     }
     pub fn provider(&self) -> Provider {
         self.provider
+    }
+    /// Move the authenticated wire to the detached Sent filer, leaving a closed lease.
+    pub(crate) fn take_session(&mut self) -> Self {
+        let closed = Self {
+            wire: None,
+            tag: 0,
+            provider: self.provider,
+            username: String::new(),
+            mode: self.mode,
+            caps: vec![],
+            qresync: false,
+            idle_rejected: false,
+            selected: FolderInfo::default(),
+            events: VecDeque::new(),
+        };
+        std::mem::replace(self, closed)
     }
     pub fn closed(&self) -> bool {
         self.wire.is_none()
