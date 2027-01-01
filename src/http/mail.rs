@@ -420,8 +420,13 @@ impl Mail<'_> {
     pub(super) async fn compose(&self, c: &mut Ctx, parsed: input::Submission) -> Result<Reply> {
         let m = match parsed {
             input::Submission::Queue(message) => {
-                return match self.s.schedule(self.scope, message).await {
+                return match self
+                    .s
+                    .schedule(self.scope, self.account, message, "web")
+                    .await
+                {
                     Ok(job) => Ok(json(c, 202, job.public_json())),
+                    Err(sync::Error::AccountChanged) => Err(error(409, ACCOUNT_CHANGED)),
                     Err(sync::Error::Store(store::Error::RenamePending)) => {
                         Err(error(503, "folder_rename_recovery_pending"))
                     }

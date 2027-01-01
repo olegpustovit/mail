@@ -328,7 +328,7 @@ impl Service {
         }
         drop(conn);
         let message = mote::rt::blocking(move || forward(original, files, &target, &tx)).await??;
-        self.schedule_as(owner, message, "rule").await?;
+        self.schedule(owner, account, message, "rule").await?;
         Ok(())
     }
     async fn advance_rule(&self, id: &str, owner: &str, account: &str) -> Result<()> {
@@ -496,7 +496,11 @@ mod tests {
             )
             .unwrap();
             assert!(m.text("body").contains("&lt;from@example.test&gt;"));
-            let id = s.schedule_as("o", m, "rule").await.unwrap().text("id");
+            let id = s
+                .schedule("o", account, m.clone(), "rule")
+                .await
+                .unwrap()
+                .text("id");
             // The queue committed but the action step did not. The original UID is gone.
             s.forward_rule(
                 "o",
@@ -534,6 +538,19 @@ mod tests {
                 Doc::array(message.raw("attachments").unwrap()).unwrap()[0].text("content"),
                 "QQ=="
             );
+            // The account changes after fetching the source, before queueing its contents.
+            crate::db::auth::save_primary(
+                &mut db,
+                "o",
+                "other@example.test",
+                &auth::seal(s.key(), b"o", b"fixture"),
+                "gen2",
+            )
+            .await?;
+            let mut next = m;
+            next.set("transactionId", "new-forward");
+            assert!(s.schedule("o", account, next, "rule").await.is_err());
+            assert!(s.outbox("o").await.unwrap().is_empty());
             Ok(())
         });
     }
