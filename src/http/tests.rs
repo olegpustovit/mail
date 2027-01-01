@@ -7,6 +7,54 @@ use std::{
 };
 
 #[test]
+fn compose_replaces_lists_instead_of_sending_to_removed_recipients() {
+    let body=br#"{"to":["old@example.test"],"to":["new@example.test"],"cc":["old@example.test"],"cc":[],"bcc":["old@example.test"],"bcc":null,"attachments":[{"filename":"old","mimeType":"text/plain","content":"QQ=="}],"attachments":[]}"#;
+    for kind in ["send", "draft"] {
+        let input::Submission::Direct(m) = input::compose(body, kind).unwrap() else {
+            panic!()
+        };
+        assert_eq!(m.mail.to, ["new@example.test"]);
+        assert!(m.mail.cc.is_empty() && m.mail.bcc.is_empty() && m.mail.attachments.is_empty());
+    }
+}
+#[test]
+fn compose_accepts_go_field_names() {
+    let body=br#"{"To":["me@example.test"],"CC":["cc@example.test"],"BCC":["bcc@example.test"],"Subject":"hi","HTML":true}"#;
+    let input::Submission::Direct(m) = input::compose(body, "send").unwrap() else {
+        panic!()
+    };
+    assert_eq!(m.mail.to, ["me@example.test"]);
+    assert_eq!(m.mail.cc, ["cc@example.test"]);
+    assert_eq!(m.mail.bcc, ["bcc@example.test"]);
+    assert!(m.mail.html);
+    assert_eq!(m.mail.subject, "hi");
+    let input::Submission::Queue(d) = input::compose(body, "outbox").unwrap() else {
+        panic!()
+    };
+    assert_eq!(d.strings("bcc").unwrap(), m.mail.bcc);
+    assert_eq!(d.raw("html"), Some("true"));
+}
+#[test]
+fn compose_queued_files_match_go_byte_slices() {
+    let body=br#"{"to":["me@example.test"],"attachments":[{"filename":"a","mimeType":"text/plain","content":[65,66,67]}]}"#;
+    let input::Submission::Queue(d) = input::compose(body, "outbox").unwrap() else {
+        panic!()
+    };
+    let files = Doc::array(d.raw("attachments").unwrap()).unwrap();
+    assert_eq!(files[0].text("content"), "QUJD");
+    let input::Submission::Queue(d) = input::compose(br#"{"attachments":[{"filename":"a","mimeType":"text/plain","content":null},{"filename":"b","mimeType":"text/plain","content":[] }]}"#, "outbox").unwrap() else { panic!() };
+    let files = Doc::array(d.raw("attachments").unwrap()).unwrap();
+    assert_eq!(files[0].raw("content"), Some("null"));
+    assert_eq!(files[1].raw("content"), Some("\"\""));
+    for bad in [
+        br#"{"attachments":[{"content":"???"}]}"#.as_slice(),
+        br#"{"attachments":[{"content":[256]}]}"#,
+    ] {
+        let err = input::compose(bad, "outbox").err().unwrap();
+        assert_eq!(err.1, "invalid_json");
+    }
+}
+#[test]
 fn browser_subscription_and_strict_input() {
     for (extra, ok) in [
         ("", true),
