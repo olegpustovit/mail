@@ -1,4 +1,4 @@
-use super::outbox::{now, stamp};
+use super::outbox::{now, source_message, stamp};
 use super::*;
 use imap::Location;
 use store::sql;
@@ -68,12 +68,19 @@ fn job(r: sql::RuleJob<'_>) -> Result<Doc> {
     d.set_docs("actions", &actions);
     Ok(d)
 }
-fn forward(
-    original: imap::Email,
-    files: Vec<mime::Attachment>,
-    target: &str,
-    tx: &str,
-) -> Result<Doc> {
+fn forward(mut original: mime::Message, target: &str, tx: &str) -> Result<Doc> {
+    let files = &mut original.attachments;
+    if files.len() > 30
+        || files.iter().map(|f| f.content.len()).sum::<usize>() > mime::MAX_ATTACHMENTS
+    {
+        return Err(Error::Invalid("forward attachments exceed 10 MB"));
+    }
+    for file in files.iter_mut() {
+        if file.mime_type.is_empty() {
+            file.mime_type = "application/octet-stream".into();
+        }
+    }
+    mime::validate_attachments(files)?;
     let date = original
         .date
         .and_then(|ts| u64::try_from(ts + i64::from(original.date_offset)).ok())
@@ -112,7 +119,7 @@ fn forward(
     }
     if !files.is_empty() {
         let attachments = files
-            .into_iter()
+            .iter()
             .map(|f| {
                 let mut a = Doc::default();
                 a.set("filename", &f.filename);
@@ -304,30 +311,10 @@ impl Service {
             return Err(Error::Invalid("linked account changed"));
         }
         store::check_rename(&mut *pg::get().await?, owner, account).await?;
-        if conn.mail.uid_validity(&source.folder).await? != source.validity {
-            return Err(Error::Invalid("mailbox generation changed"));
-        }
-        let original = conn.mail.get_email(&source.folder, &source.id).await?;
-        if original.attachments.len() > 30
-            || original.attachments.iter().map(|f| f.size).sum::<i64>()
-                > mime::MAX_ATTACHMENTS as i64
-        {
-            return Err(Error::Invalid("forward attachments exceed 10 MB"));
-        }
-        let mut files = vec![];
-        for attachment in &original.attachments {
-            let mut part = conn
-                .mail
-                .get_attachment(&source.folder, &source.id, &attachment.filename)
-                .await?;
-            if part.mime_type.is_empty() {
-                part.mime_type = "application/octet-stream".into();
-            }
-            files.push(part);
-            mime::validate_attachments(&files)?;
-        }
+        let original =
+            source_message(&mut conn.mail, &source.folder, &source.id, source.validity).await?;
         drop(conn);
-        let message = mote::rt::blocking(move || forward(original, files, &target, &tx)).await??;
+        let message = mote::rt::blocking(move || forward(original, &target, &tx)).await??;
         self.schedule(owner, account, message, "rule").await?;
         Ok(())
     }
@@ -458,6 +445,42 @@ impl Service {
 mod tests {
     use super::*;
     #[test]
+    fn forward_keeps_distinct_parts_with_the_same_name() {
+        pg::test::run(async |_| {
+            let status = "* STATUS INBOX (UIDVALIDITY 7)\r\n";
+            let select = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n";
+            let raw = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=x.txt\r\n\r\none\r\n--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=x.txt\r\n\r\ntwo\r\n--b--\r\n";
+            let body = format!(
+                "* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n{raw})\r\n",
+                raw.len()
+            );
+            let (mut mail, _) = super::super::moves::tests::peer(&[status, select, &body]).await;
+            let original = source_message(&mut mail, "INBOX", "1", 7).await.unwrap();
+            let message = forward(original, "a@example.test", "tx").unwrap();
+            let files = Doc::array(message.raw("attachments").unwrap()).unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].text("content"), "b25l");
+            assert_eq!(files[1].text("content"), "dHdv");
+            Ok(())
+        });
+    }
+    #[test]
+    fn forward_source_checks_selected_generation() {
+        pg::test::run(async |_| {
+            let (mut mail, log) = super::super::moves::tests::peer(&[
+                "* STATUS INBOX (UIDVALIDITY 7)\r\n",
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 8] new\r\n",
+            ])
+            .await;
+            assert!(matches!(
+                source_message(&mut mail, "INBOX", "1", 7).await,
+                Err(Error::Imap(imap::Error::LocationChanged))
+            ));
+            assert!(!log.borrow().contains("UID FETCH"));
+            Ok(())
+        });
+    }
+    #[test]
     fn restart_after_forward_consumes_receipt_and_disabled_action() {
         pg::test::run(async |schema| {
             let s = super::super::outbox::tests::service(schema).await;
@@ -480,17 +503,17 @@ mod tests {
             assert!(s.apply_rules("o", "stale").await.is_err());
             let tx = format!("rule:{}", store::identity(&["k", &actions[0].text("key")]));
             let m = forward(
-                imap::Email {
+                mime::Message {
                     from: "Build <from@example.test>".into(),
                     subject: "passed".into(),
                     body_html: "<b>body</b>".into(),
+                    attachments: vec![mime::Attachment {
+                        filename: "note.txt".into(),
+                        mime_type: "text/plain".into(),
+                        content: vec![65],
+                    }],
                     ..Default::default()
                 },
-                vec![mime::Attachment {
-                    filename: "note.txt".into(),
-                    mime_type: "text/plain".into(),
-                    content: vec![65],
-                }],
                 "forward@example.test",
                 &tx,
             )

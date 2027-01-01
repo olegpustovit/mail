@@ -260,6 +260,17 @@ fn receipt(r: &sql::Outbox<'_>) -> Doc {
     }
     d
 }
+pub(super) async fn source_message(
+    mail: &mut imap::Client<impl mote::client::Wire>,
+    folder: &str,
+    id: &str,
+    validity: u32,
+) -> Result<mime::Message> {
+    if validity == 0 || mail.uid_validity(folder).await? != validity {
+        return Err(Error::Invalid("mailbox generation changed"));
+    }
+    Ok(mail.message(folder, id, validity).await?.1)
+}
 fn outgoing(d: &Doc, from: String) -> Result<smtp::Outgoing> {
     let mut mail = smtp::Outgoing {
         from,
@@ -481,15 +492,14 @@ impl Service {
         let reply = d.text("replyId");
         if !reply.is_empty() {
             let folder = d.text("replyFolder");
-            if conn.mail.uid_validity(&folder).await? != number(&d, "replyValidity")? {
-                return Err(Error::Invalid("reply mailbox changed before delivery"));
-            }
-            let original = conn.mail.get_email(&folder, &reply).await?;
-            mail.thread(&mime::Message {
-                message_id: original.message_id,
-                references: original.references,
-                ..Default::default()
-            });
+            let original = source_message(
+                &mut conn.mail,
+                &folder,
+                &reply,
+                number(&d, "replyValidity")?,
+            )
+            .await?;
+            mail.thread(&original);
         }
         let mut result = conn.send(mail).await;
         if !matches!(result, Ok(()) | Err(Error::Smtp(smtp::Error::SentCopy(_)))) {
