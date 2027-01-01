@@ -6,7 +6,7 @@
   "scripts": {
     "build": "vite build && bun scripts/service-worker.mjs",
     "test": "bun test test/*.test.js",
-    "test:browser": "bun scripts/verify-browser.mjs",
+    "test:browser": "bun scripts/verify-browser.mjs && bun test/accounts.browser.js",
     "test:performance": "bun scripts/verify-performance.mjs"
   },
   "dependencies": {
