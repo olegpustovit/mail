@@ -5,6 +5,9 @@ WITH rels AS (
 ), details AS (
     SELECT jsonb_build_array('relation', r.relname, r.relkind, r.relrowsecurity, r.relforcerowsecurity, r.relpersistence <> 'u', r.relam, r.relispartition, r.relhassubclass, r.reloptions, r.relreplident) AS spec FROM rels r
     UNION ALL SELECT jsonb_build_array('column', r.relname, a.attnum, a.attname, a.atttypid, a.atttypmod,
+        a.attstorage, to_jsonb(a)->>'attcompression',
+        -- PostgreSQL assigns a transient pg_attver on creation.
+        ARRAY(SELECT opt FROM unnest(a.attoptions) opt WHERE NOT starts_with(opt,'pg_attver=')),
         a.attnotnull, a.attidentity, a.attgenerated, a.attcollation, pg_get_expr(d.adbin, d.adrelid))
     FROM rels r JOIN pg_attribute a ON a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
     LEFT JOIN pg_attrdef d ON d.adrelid = r.oid AND d.adnum = a.attnum
@@ -12,11 +15,13 @@ WITH rels AS (
         c.condeferred, pg_get_constraintdef(c.oid, true))
     FROM rels r JOIN pg_constraint c ON c.conrelid = r.oid
     UNION ALL SELECT jsonb_build_array('index', r.relname, c.relname, c.relam, i.indisunique,
-        i.indisprimary, i.indisvalid, i.indisready, i.indislive, c.reloptions, i.indimmediate, i.indnkeyatts, i.indoption::text,
+        (to_jsonb(i)->>'indnullsnotdistinct')::boolean, i.indisprimary, i.indisvalid, i.indisready, i.indislive, c.reloptions, i.indimmediate, i.indnkeyatts, i.indoption::text,
         i.indclass::text, i.indcollation::text,
         ARRAY(SELECT pg_get_indexdef(i.indexrelid, n, false) FROM generate_series(1, i.indnatts) n),
         pg_get_expr(i.indpred, i.indrelid))
     FROM rels r JOIN pg_index i ON i.indrelid = r.oid JOIN pg_class c ON c.oid = i.indexrelid
+    UNION ALL SELECT jsonb_build_array('inheritance', r.relname)
+    FROM rels r JOIN pg_inherits i ON i.inhrelid = r.oid
     UNION ALL SELECT jsonb_build_array('trigger', r.relname, t.tgname)
     FROM rels r JOIN pg_trigger t ON t.tgrelid = r.oid AND NOT t.tgisinternal
     UNION ALL SELECT jsonb_build_array('policy', r.relname, p.polname)

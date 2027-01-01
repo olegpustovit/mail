@@ -46,7 +46,14 @@ pub async fn migrate(url: &str) -> Result<(), Error> {
             "Mail tables resolve outside current schema; check search_path",
         ));
     }
-    if !recorded {
+    // An empty history table is not proof of adoption. Never let the
+    // idempotent Go DDL fill holes in a partially installed legacy schema.
+    let tracked = recorded
+        && db
+            .query("SELECT 1 FROM _lean_migrations LIMIT 1", &[], |_| {})
+            .await?
+            != 0;
+    if !tracked {
         let actual = catalog(&mut db, &schema).await?;
         if !actual.is_empty() {
             let mut tx = db.transaction().await?;
@@ -101,6 +108,11 @@ mod tests {
         });
     }
 
+    const GO_DDL_HASH: [u8; 32] = [
+        185, 233, 115, 219, 191, 156, 76, 92, 163, 238, 46, 181, 109, 183, 79, 108, 108, 114, 101,
+        138, 120, 124, 123, 106, 9, 116, 95, 87, 144, 141, 78, 115,
+    ];
+
     #[test]
     fn adopts_go_without_replacing_tables_or_rows() {
         pg::test::run(async |schema| {
@@ -108,6 +120,14 @@ mod tests {
             let go = std::env::var("MAIL_TEST_GO_DDL")
                 .map(|p| std::fs::read_to_string(p).unwrap())
                 .unwrap_or_else(|_| MIGRATIONS[0].1.into());
+            // The original Go constants differ only by blank lines. Pin their
+            // normalized bytes even after removing Go from this repository.
+            let normalized = go
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with("--"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(pg::sha256(normalized.as_bytes()), GO_DDL_HASH);
             db.batch(&go).await?;
             db.batch(
                 "INSERT INTO accounts VALUES ('a','b','legacy','id');
