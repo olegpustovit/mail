@@ -139,7 +139,7 @@ impl Service {
             return Err(Error::Stopped);
         }
         let fp = fingerprint(&provider, &account, &password);
-        let provider = provider.as_str().try_into()?;
+        let provider = provider.parse()?;
         if let Some(m) = state.monitor.borrow().as_ref()
             && !m.stopped.get()
             && m.fp == fp

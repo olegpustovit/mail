@@ -191,10 +191,10 @@ fn cancel_during_greeting_login_select_search_append_and_idle() {
 fn login_capability_provider_and_auth_failure() {
     test(async {
         for (name, host) in [("icloud", "imap.mail.me.com"), ("gmail", "imap.gmail.com")] {
-            let provider = Provider::try_from(name)?;
+            let provider = name.parse::<Provider>()?;
             assert_eq!(provider.host(), host);
         }
-        assert!(Provider::try_from("somehost").is_err());
+        assert!("somehost".parse::<Provider>().is_err());
         let p = Peer::new(&format!(
             "* OK [CAPABILITY IMAP4rev1] ready\r\nA1 OK welcome\r\n* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\nA2 OK caps\r\n{SELECT}A3 OK selected\r\n* BYE closing\r\nA4 OK logout\r\n"
         ));

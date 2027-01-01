@@ -111,9 +111,9 @@ impl Provider {
         }
     }
 }
-impl TryFrom<&str> for Provider {
-    type Error = Error;
-    fn try_from(s: &str) -> Result<Self> {
+impl std::str::FromStr for Provider {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self> {
         match s {
             "icloud" => Ok(Self::ICloud),
             "gmail" => Ok(Self::Gmail),

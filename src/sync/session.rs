@@ -226,7 +226,7 @@ impl Service {
             s.close().await?
         }
         let mut c =
-            imap::Client::connect(provider.try_into()?, address, password, imap::Mode::Command)
+            imap::Client::connect(provider.parse()?, address, password, imap::Mode::Command)
                 .await?;
         let list = c.list_folders().await;
         let closed = c.close().await;
@@ -307,7 +307,7 @@ impl Service {
                     c
                 } else {
                     let mail = imap::Client::connect(
-                        provider.as_str().try_into()?,
+                        provider.parse()?,
                         &address,
                         &password,
                         imap::Mode::Command,
