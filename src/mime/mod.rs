@@ -3,6 +3,8 @@ use std::{collections::HashMap, fmt};
 
 mod encode;
 mod html;
+pub use html::{Content, RemoteImage, message_content};
+pub mod remote;
 use charset::Charset;
 pub use data_encoding::{BASE64, BASE64_NOPAD};
 pub use encode::{MAX_ATTACHMENTS, encode, encoded_word, uuid, validate_attachments};
