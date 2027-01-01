@@ -190,7 +190,7 @@ FROM mail_moves WHERE owner=$1 AND account=$2 AND state IN ('snoozed','moved','m
 AND (marker=ANY($6) OR (cur_folder,cur_uid,cur_validity) IN (SELECT * FROM unnest($3::text[],$4::text[],$5::bigint[]))) ORDER BY created;
 
 -- name: pause_moves(id, owner)
-UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2;
+UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2 AND next_attempt<=now();
 
 -- name: insert_rename(id, owner, account, actor, transaction, from_name, to_name, delimiter, generations, validity, state, next_attempt, created, expires?, references_updated, error)
 INSERT INTO mail_folder_ops (id, owner, account, actor, transaction, from_name, to_name, delimiter, generations, validity, state, next_attempt, created, expires, references_updated, error)
@@ -312,8 +312,9 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20;
 -- name: reschedule(id, owner, account, until?)
 UPDATE mail_moves SET until=$4,next_attempt=$4 WHERE id=$1 AND owner=$2 AND account=$3 AND state='snoozed' RETURNING id;
 
--- name: wake(id, owner, account, target, undo)
-UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3;
+-- name: wake(id, owner, account, target, undo, automatic)
+UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3
+AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_attempt<=now()));
 
 -- name: move_error(id, owner, account, permanent)
 UPDATE mail_moves SET
@@ -322,7 +323,7 @@ UPDATE mail_moves SET
     state=CASE WHEN $4 THEN 'failed' ELSE state END WHERE id=$1 AND owner=$2 AND account=$3;
 
 -- name: move_paused(id, owner, account)
-UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled');
+UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled') AND next_attempt<=now();
 
 -- name: rename_pending(owner, account)
 SELECT EXISTS(SELECT FROM mail_folder_ops WHERE owner=$1 AND account=$2 AND state='pending') AS "pending!";

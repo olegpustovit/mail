@@ -576,6 +576,29 @@ async fn seed_move(db: &mut Pg) -> Result<String> {
 }
 
 #[test]
+fn stale_wake_cannot_override_a_reschedule() {
+    run(async |_, db| {
+        let id = seed_move(db).await?;
+        assert_eq!(sql::due_move(db, |_| {}).await?, 1);
+        sql::reschedule(db, &id, "o", "a", None, |_| {}).await?;
+        sql::pause_moves(db, &id, "o").await?;
+        sql::move_paused(db, &id, "o", "a").await?;
+        sql::load_move(db, &id, "o", "a", |r| assert!(r.next_attempt.is_none())).await?;
+        sql::wake(db, &id, "o", "a", "INBOX", false, true).await?;
+        assert_eq!(
+            sql::snoozed_at(db, "o", "a", "INBOX", "2", 7, |_| {}).await?,
+            1
+        );
+        sql::wake(db, &id, "o", "a", "INBOX", false, false).await?;
+        assert_eq!(
+            sql::due_move(db, |r| assert_eq!(r.state, "waking")).await?,
+            1
+        );
+        Ok(())
+    });
+}
+
+#[test]
 fn access_pauses_every_job_without_consuming_an_attempt() {
     run(async |_, db| {
         let id = seed_move(db).await?;
@@ -810,7 +833,7 @@ fn move_snooze_activity_and_retry_isolation() {
             assert!(!r.data.0.contains("snoozeError"))
         })
         .await?;
-        sql::wake(db, &id, "o", "a", "INBOX", true).await?;
+        sql::wake(db, &id, "o", "a", "INBOX", true, false).await?;
         assert_eq!(
             sql::due_move(db, |r| assert!(r.undo && r.state == "waking")).await?,
             1

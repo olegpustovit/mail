@@ -2430,7 +2430,7 @@ AND (marker=ANY($6) OR (cur_folder,cur_uid,cur_validity) IN (SELECT * FROM unnes
     }
 
     pub async fn pause_moves(db: &mut Pg, id: &str, owner: &str) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2";
+        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2 AND next_attempt<=now()";
         let params = [Param::Text(id), Param::Text(owner)];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
@@ -3436,14 +3436,17 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         account: &str,
         target: &str,
         undo: bool,
+        automatic: bool,
     ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3";
+        static SQL: &str = r"UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3
+AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_attempt<=now()))";
         let params = [
             Param::Text(id),
             Param::Text(owner),
             Param::Text(account),
             Param::Text(target),
             Param::Bool(undo),
+            Param::Bool(automatic),
         ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
@@ -3476,7 +3479,7 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         owner: &str,
         account: &str,
     ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled')";
+        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled') AND next_attempt<=now()";
         let params = [Param::Text(id), Param::Text(owner), Param::Text(account)];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
