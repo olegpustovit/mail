@@ -3,6 +3,6 @@ mod auth;
 mod db;
 mod imap;
 mod mime;
-pub mod store;
+mod store;
 
 fn main() {}
