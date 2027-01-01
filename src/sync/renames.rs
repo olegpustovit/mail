@@ -31,6 +31,21 @@ impl From<sql::FolderOp<'_>> for Op {
 }
 impl Op {
     async fn reconcile(&self, mail: &mut imap::Client<impl mote::client::Wire>) -> Result<()> {
+        // A cancellation or a completed retry can win the command slot first.
+        let mut pending = false;
+        sql::folder_op(
+            &mut *pg::get().await?,
+            &self.id,
+            &self.owner,
+            &self.account,
+            |r| {
+                pending = r.state == "pending";
+            },
+        )
+        .await?;
+        if !pending {
+            return Err(Error::Invalid("rename account or state changed"));
+        }
         let names = mail.list_folders().await?;
         match (names.contains(&self.from), names.contains(&self.to)) {
             (true, false) => {
@@ -290,6 +305,7 @@ mod tests {
     #[test]
     fn lost_rename_reconciles_destination_generation_only() {
         pg::test::run(async |schema| {
+            pg::configure(schema.url().to_owned().leak(), 2);
             let mut db = schema.connect().await?;
             pg::migrate(&mut db, crate::db::MIGRATIONS).await?;
             sql::insert_rename(
@@ -357,6 +373,14 @@ mod tests {
             })
             .await?;
             assert_eq!(sql::due_rename(&mut db, |_| panic!()).await?, 0);
+            // A worker selected the operation before another request finished it.
+            let (mut mail, log) = peer(&[
+                "* LIST () \"/\" Clients\r\n",
+                "* STATUS Clients (UIDVALIDITY 7)\r\n",
+            ])
+            .await;
+            let _ = op.reconcile(&mut mail).await;
+            assert!(!log.borrow().contains("RENAME"));
             Ok(())
         });
     }
