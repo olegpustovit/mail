@@ -268,8 +268,7 @@ impl Mailbox {
         Ok(job)
     }
     pub async fn snooze(&self, from: &Location, until: Option<Timestamp>) -> Result<()> {
-        let time = now();
-        if until.is_some_and(|t| t <= time || t >= next_year(time)) {
+        if until.is_some_and(|t| !Service::valid_snooze_time(t)) {
             return Err(Error::Invalid(
                 "snooze must be in the future and within one year",
             ));
@@ -370,6 +369,10 @@ impl Mailbox {
     }
 }
 impl Service {
+    pub fn valid_snooze_time(t: Timestamp) -> bool {
+        let time = now();
+        t > time && t < next_year(time)
+    }
     pub(super) async fn run_move(&self) -> Result<()> {
         let mut job = None;
         sql::due_move(&mut *pg::get().await?, |r| job = Some(Move::from(r))).await?;
