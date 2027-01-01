@@ -226,3 +226,42 @@ fn partial_base64_and_malformed_full_message() {
     assert_eq!(sync_snippet(header, b"SGVsbG8"), "Hel");
     assert!(parse(&[&header[..], b"SGVsbG8"].concat()).is_err());
 }
+
+#[test]
+fn quoted_local_parts_comments_and_extended_fallbacks() {
+    for value in [r#""a b"@test"#, r#""a@b"@example.test"#] {
+        assert_eq!(parse_address(value).unwrap().address, value);
+    }
+    assert_eq!(
+        parse_address("x@test (Display Name)").unwrap().name,
+        "Display Name"
+    );
+    for bad in [
+        "<abc@x>,",
+        "a@b;",
+        r#""abc> TO:<x"@test"#,
+        r#""abc" def"@test"#,
+    ] {
+        assert!(parse_address(bad).is_err(), "{bad}");
+    }
+    for params in [
+        "filename=default.txt; filename*=utf-8''%C3%A9.txt",
+        "filename*=utf-8''%C3%A9.txt; filename=default.txt",
+        "filename=default.txt; filename*0*=utf-8''%C3;filename*1*=%A9.txt",
+    ] {
+        let raw = format!(
+            "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; {params}\r\n\r\ntext"
+        );
+        assert_eq!(
+            parse(raw.as_bytes()).unwrap().attachments[0].filename,
+            "é.txt"
+        );
+    }
+}
+
+#[test]
+fn long_unbroken_subject_stays_within_the_header_limit() {
+    let value = "x".repeat(950);
+    let raw = encode(&[("Subject", &value)], "ok", false, &[]).unwrap();
+    assert_eq!(parse_headers(&raw).unwrap().subject, value);
+}

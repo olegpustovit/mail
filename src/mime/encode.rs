@@ -74,7 +74,7 @@ fn header(out: &mut String, key: &str, value: &str) -> Result<(), Error> {
     }
     let encoded;
     let mut value = if key.eq_ignore_ascii_case("subject")
-        && (!value.is_ascii() || value.len() > 980 || value.contains("=?"))
+        && (!value.is_ascii() || value.len() > 920 || value.contains("=?"))
     {
         encoded = encoded_word(value);
         &encoded

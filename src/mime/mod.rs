@@ -1,5 +1,6 @@
 //! MIME shared by IMAP, drafts and SMTP. Run full-message work on rt::blocking.
-use std::{collections::HashMap, fmt};
+use regex_lite::Regex;
+use std::{collections::HashMap, fmt, sync::LazyLock};
 
 mod charset;
 mod encode;
@@ -138,13 +139,30 @@ pub fn parse_address(value: &str) -> Result<Address, Error> {
     if value.len() > 4096 || value.chars().any(char::is_control) {
         return Err(Error::Address);
     }
+    let value = value.trim();
+    if value.ends_with([',', ';']) {
+        return Err(Error::Address);
+    }
+    // addrparse treats a bare quoted local-part as a display name. Preserve quoting
+    // for the SMTP path instead of sending an unquoted space or second '@'.
+    let wrapped;
+    let value = if value.starts_with('"')
+        && value
+            .rsplit_once('@')
+            .is_some_and(|(local, _)| local.ends_with('"') && !local.contains('<'))
+    {
+        wrapped = format!("<{value}>");
+        &wrapped
+    } else {
+        value
+    };
     let raw = format!("To: {}", normalize_words(value));
     let (h, _) = mailparse::parse_header(raw.as_bytes()).map_err(|_| Error::Address)?;
     let a = mailparse::addrparse_header(&h)
         .ok()
         .and_then(|list| list.extract_single_info())
         .ok_or(Error::Address)?;
-    let name = a.display_name.unwrap_or_default();
+    let mut name = a.display_name.unwrap_or_default();
     let address = a.addr;
     let (local, domain) = address.rsplit_once('@').ok_or(Error::Address)?;
     let dot_atom = |s: &str| {
@@ -156,13 +174,24 @@ pub fn parse_address(value: &str) -> Result<Address, Error> {
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace() || "()<>@,;:\"\\[]".contains(c))
     };
+    if name.is_empty()
+        && let Some(comment) = value
+            .strip_prefix(&address)
+            .and_then(|v| v.trim().strip_prefix('('))
+            .and_then(|v| v.strip_suffix(')'))
+    {
+        name = decode_header(comment);
+    }
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^"([^"\\<>]|\\[ -;=?-~])*"$"#).unwrap());
     let ip_literal = domain
         .strip_prefix('[')
         .and_then(|d| d.strip_suffix(']'))
         .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok());
     if name.chars().any(char::is_control)
+        || address.chars().any(char::is_control)
         || address.len() > 254
-        || !dot_atom(local)
+        || !(dot_atom(local) || QUOTED.is_match(local))
         || !(dot_atom(domain) || ip_literal)
     {
         return Err(Error::Address);
@@ -186,6 +215,13 @@ fn addresses(headers: &[MailHeader<'_>], key: &str) -> Vec<String> {
     let Some(header) = raw_header(headers, key) else {
         return result;
     };
+    if let Ok(single) = parse_address(&header) {
+        return vec![if single.name.is_empty() {
+            single.address
+        } else {
+            format!("{} <{}>", single.name, single.address)
+        }];
+    }
     let raw = format!("X: {}", normalize_words(&header));
     let Some(list) = mailparse::parse_header(raw.as_bytes())
         .ok()
@@ -241,6 +277,23 @@ pub fn sync_headers(raw: &[u8]) -> SyncHeaders {
     }
 }
 
+// Go prefers a valid RFC 2231 extension to its ASCII fallback; mailparse
+// normally prefers the fallback. Rename just the plain parameter before parsing.
+fn prefer_extended(value: &str) -> std::borrow::Cow<'_, str> {
+    static PARAM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)"(?:[^"\\]|\\.)*"|;\s*(filename|name)\s*="#).unwrap());
+    if !value.contains('*') {
+        return value.into();
+    }
+    PARAM.replace_all(value, |m: &regex_lite::Captures| {
+        if let Some(key) = m.get(1) {
+            format!("; fallback-{}=", key.as_str())
+        } else {
+            m[0].to_owned()
+        }
+    })
+}
+
 struct Reader {
     message: Message,
     parts: usize,
@@ -255,7 +308,7 @@ impl Reader {
             return Err(Error::TooComplex);
         }
         let ty = raw_header(h, "Content-Type")
-            .map(|v| mailparse::parse_content_type(&v))
+            .map(|v| mailparse::parse_content_type(&prefer_extended(&v)))
             .unwrap_or_default();
         let kind = &ty.mimetype;
         if kind.starts_with("multipart/") {
@@ -266,8 +319,8 @@ impl Reader {
                 .ok_or(Error::Malformed)?;
             return self.multipart(body, format!("--{boundary}").as_bytes(), depth);
         }
-        let disp =
-            raw_header(h, "Content-Disposition").map(|v| mailparse::parse_content_disposition(&v));
+        let disp = raw_header(h, "Content-Disposition")
+            .map(|v| mailparse::parse_content_disposition(&prefer_extended(&v)));
         let text = kind.starts_with("text/");
         let inline = match disp.as_ref().map(|d| &d.disposition) {
             Some(DispositionType::Inline) => true,
@@ -319,8 +372,16 @@ impl Reader {
             }
         } else if let Some(name) = disp
             .as_ref()
-            .and_then(|d| d.params.get("filename"))
-            .or_else(|| ty.params.get("name"))
+            .and_then(|d| {
+                d.params
+                    .get("filename")
+                    .or_else(|| d.params.get("fallback-filename"))
+            })
+            .or_else(|| {
+                ty.params
+                    .get("name")
+                    .or_else(|| ty.params.get("fallback-name"))
+            })
             .filter(|s| !s.is_empty())
         {
             message.attachments.push(Attachment {

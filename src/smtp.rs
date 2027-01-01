@@ -224,10 +224,12 @@ impl Client {
             let cc_line = addresses(&cc);
             let mut headers = vec![
                 ("From", display.as_str()),
-                ("To", &to_line),
                 ("Subject", &mail.subject),
                 ("Message-ID", &id),
             ];
+            if !recipients.is_empty() {
+                headers.push(("To", &to_line));
+            }
             if !cc.is_empty() {
                 headers.push(("Cc", &cc_line));
             }
@@ -525,6 +527,17 @@ mod tests {
             ] {
                 assert!(c.prepare(m).await.is_err());
             }
+            let hidden = c
+                .prepare(Outgoing {
+                    to: vec![],
+                    bcc: vec!["other@example.test".into()],
+                    ..outgoing()
+                })
+                .await
+                .unwrap();
+            assert_eq!(hidden.recipients, ["other@example.test"]);
+            let raw = std::str::from_utf8(&hidden.raw).unwrap();
+            assert!(!raw.contains("\r\nTo:") && !raw.contains("other@example.test"));
             assert!(c.send(outgoing(), None).await.is_err());
             rt::stop();
         })
