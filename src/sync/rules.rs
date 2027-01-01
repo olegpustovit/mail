@@ -233,6 +233,7 @@ impl Service {
     pub async fn retry_rule_job(&self, owner: &str, id: &str) -> Result<()> {
         let account = self.account(owner).await?;
         sql::retry_rule(&mut *pg::get().await?, id, owner, &account).await?;
+        self.wake_jobs();
         Ok(())
     }
     pub(super) async fn run_rule_application(&self) -> Result<()> {
@@ -450,5 +451,90 @@ impl Service {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restart_after_forward_consumes_receipt_and_disabled_action() {
+        pg::test::run(async |schema| {
+            let s = super::super::outbox::tests::service(schema).await;
+            let mut db = schema.connect().await?;
+            let account = "me@example.test";
+            let rule=Doc::parse(r#"{"id":"test-rule","enabled":true,"field":"subject","match":"contains","value":"passed","actions":[{"action":"forward","target":"forward@example.test"},{"action":"read"}]}"#).unwrap();
+            let mut patch = Doc::default();
+            patch.set_docs("rules", &[rule]);
+            s.patch_preferences("o", &patch).await.unwrap();
+            let prefs = s.preferences("o").await.unwrap();
+            let rules = rules(prefs.raw("rules")).unwrap();
+            let message=Doc::parse(r#"{"_owner":"o","_account":"me@example.test","key":"k","subject":"passed","folder":"INBOX","id":"1","uidValidity":7}"#).unwrap();
+            let job = store::rule_job(&rules, &message, &stamp(now()), address)
+                .unwrap()
+                .unwrap();
+            let actions = Doc::array(job.raw("actions").unwrap()).unwrap();
+            sql::insert_rule(&mut db, "o", account, &job.json()).await?;
+            let status = s.rules_status("o").await.unwrap();
+            assert!(!status.json().contains("condition_hash"));
+            assert!(s.apply_rules("o", "stale").await.is_err());
+            let tx = format!("rule:{}", store::identity(&["k", &actions[0].text("key")]));
+            let m = forward(
+                imap::Email {
+                    from: "Build <from@example.test>".into(),
+                    subject: "passed".into(),
+                    body_html: "<b>body</b>".into(),
+                    ..Default::default()
+                },
+                vec![mime::Attachment {
+                    filename: "note.txt".into(),
+                    mime_type: "text/plain".into(),
+                    content: vec![65],
+                }],
+                "forward@example.test",
+                &tx,
+            )
+            .unwrap();
+            assert!(m.text("body").contains("&lt;from@example.test&gt;"));
+            let id = s.schedule_as("o", m, "rule").await.unwrap().text("id");
+            // The queue committed but the action step did not. The original UID is gone.
+            s.forward_rule(
+                "o",
+                account,
+                &Location {
+                    folder: "INBOX".into(),
+                    id: "1".into(),
+                    validity: 7,
+                },
+                "k",
+                &actions[0],
+            )
+            .await
+            .unwrap();
+            let mut disabled = rules[0].clone();
+            disabled.set_raw("enabled", "false").unwrap();
+            patch.set_docs("rules", &[disabled]);
+            s.patch_preferences("o", &patch).await.unwrap();
+            s.run_rule_job().await.unwrap();
+            assert_eq!(
+                db.query(
+                    "SELECT FROM mail_rule_jobs WHERE step=2 AND state='done'",
+                    &[],
+                    |_| {}
+                )
+                .await?,
+                1
+            );
+            let q = s.outbox("o").await.unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].text("actor"), "rule");
+            let message = s.outbox_message("o", &id).await.unwrap();
+            assert_eq!(message.raw("automated"), Some("true"));
+            assert_eq!(
+                Doc::array(message.raw("attachments").unwrap()).unwrap()[0].text("content"),
+                "QQ=="
+            );
+            Ok(())
+        });
     }
 }

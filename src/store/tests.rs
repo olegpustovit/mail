@@ -296,7 +296,7 @@ fn preferences_defaults_patching_validation_and_unlink_scopes() {
         let p = preferences(db, "o").await?;
         assert_eq!(p.text("theme"), "dark");
         assert_eq!(p.raw("undoSeconds"), Some("10"));
-        validate_preferences(&p, valid)?;
+        preferences::validate_preferences(&p, valid)?;
         let mut w = write("o").await;
         for raw in [
             r#"{"undoSeconds":11}"#,
@@ -455,10 +455,7 @@ fn delivery_claim_race_restore_and_receipt_retention() {
             1
         );
         for _ in 0..2 {
-            assert_eq!(
-                w.restore(db, "a", &key, |v| Ok(v.to_vec())).await?,
-                b"original"
-            );
+            assert_eq!(w.restore(db, "a", &key, Ok).await?, b"original");
         }
         db.batch("UPDATE mail_outbox SET payload_expires=now()-interval '1 hour'")
             .await?;

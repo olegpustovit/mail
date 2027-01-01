@@ -225,7 +225,7 @@ fn wants(p: &Doc, account: &str, m: &Doc, time: &str) -> Result<bool> {
     let from = address(&m.text("from"));
     if p.strings("vip")?
         .iter()
-        .any(|a| a.eq_ignore_ascii_case(&from))
+        .any(|a| address(a).eq_ignore_ascii_case(&from))
     {
         return Ok(true);
     }
@@ -376,7 +376,14 @@ impl Service {
         sql::remove_device(&mut *pg::get().await?, id, owner, &account).await?;
         Ok(())
     }
-    async fn send_push(&self, d: &Device, subject: &str, m: &Doc, key: &str) -> Result<u16> {
+    async fn send_push(
+        &self,
+        d: &Device,
+        subject: &str,
+        m: &Doc,
+        key: &str,
+        post: impl AsyncFn(&str, &[(&str, &str)], &[u8]) -> std::result::Result<u16, publichttp::Error>,
+    ) -> Result<u16> {
         let (public, mut private) = self.push_keys().await?;
         let scalar = auth::open(self.key(), b"", &mut private)
             .ok_or(Error::Invalid("invalid encrypted mail"))?;
@@ -404,7 +411,7 @@ impl Service {
             now().unix_micros() / 1_000_000,
         )?;
         let encrypted = sub.encrypt(plain.as_bytes())?;
-        Ok(publichttp::post(
+        Ok(post(
             &sub.endpoint,
             &[
                 ("Authorization", &header),
@@ -419,7 +426,12 @@ impl Service {
         .await
         .unwrap_or_default())
     }
-    async fn push_device(&self, d: &Device, subject: &str) -> Result<()> {
+    async fn push_device(
+        &self,
+        d: &Device,
+        subject: &str,
+        post: impl AsyncFn(&str, &[(&str, &str)], &[u8]) -> std::result::Result<u16, publichttp::Error>,
+    ) -> Result<()> {
         let valid = self
             .auth()
             .active_session(auth::mailbox_owner(&d.owner), &d.session)
@@ -448,7 +460,7 @@ impl Service {
                 if let Some(m) = current.transpose()?
                     && wants(&p, &d.account, &m, &clock(&d.zone).await?)?
                 {
-                    match self.send_push(d, subject, &m, &arrival.key).await? {
+                    match self.send_push(d, subject, &m, &arrival.key, &post).await? {
                         404 | 410 => return d.drop_subscription().await,
                         200..=299 => (),
                         _ => {
@@ -496,7 +508,7 @@ impl Service {
         .await?;
         for d in devices {
             if self
-                .owner_work(&d.owner, self.push_device(&d, &subject))
+                .owner_work(&d.owner, self.push_device(&d, &subject, publichttp::post))
                 .await
                 .is_err()
             {
@@ -512,6 +524,31 @@ mod tests {
     use super::*;
     fn decode(s: &str) -> Vec<u8> {
         URL.decode(s.as_bytes()).unwrap()
+    }
+    #[test]
+    fn rfc8291_appendix_a() -> Result<()> {
+        let encrypted = record(
+            &decode("kyrL1jIIOHEzg3sM2ZWRHDRB62YACZhhSlknJ672kSs"),
+            &decode("BTBZMqHH6r4Tts7J_aSIgg"),
+            &decode(
+                "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            ),
+            &decode(
+                "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8",
+            ),
+            &decode("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap(),
+            b"When I grow up, I want to be a watermelon",
+            false,
+        )?;
+        assert_eq!(
+            URL.encode(&encrypted),
+            concat!(
+                "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml",
+                "mlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPT",
+                "pK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+            )
+        );
+        Ok(())
     }
     // Synthetic Go 1.26 crypto/ecdh, crypto/hkdf, crypto/aes and cipher.NewGCM fixture.
     const UA: &str =
@@ -566,6 +603,115 @@ mod tests {
         assert_eq!(claims.text("aud"), "https://push.example.test");
         assert_eq!(claims.raw("exp"), Some("44434"));
         Ok(())
+    }
+    #[test]
+    fn retries_do_not_consume_arrivals_or_keep_dead_devices() {
+        pg::test::run(async |schema| {
+            let s = super::super::outbox::tests::service(schema).await;
+            let mut db = schema.connect().await?;
+            let subject = "https://mail.example.test";
+            let account = "me@example.test";
+            s.configure_push(subject);
+            let public = s.push_public_key().await.unwrap();
+            assert_eq!(public, s.push_public_key().await.unwrap());
+            let sub = Subscription {
+                endpoint: "https://push.example.test/opaque".into(),
+                ua: decode(UA).try_into().unwrap(),
+                auth: [0; 16],
+                mailbox_id: String::new(),
+            };
+            let mut registration = Doc::default();
+            registration
+                .set_raw("subscription", &sub.serialize("").unwrap())
+                .unwrap();
+            registration.set("name", "Test");
+            registration.set("zone", "Europe/Zagreb");
+            assert!(clock("missing/timezone").await.is_err());
+            crate::db::auth::put(&mut db, "session", "session", "o", "", "{}", 3600).await?;
+            let device = s
+                .save_push_device("o", "session", &registration, "primary")
+                .await
+                .unwrap();
+            assert!(!device.json().contains("opaque"));
+            let id = device.text("id");
+            let mut cipher = vec![];
+            sql::due_devices(&mut db, |r| cipher = r.payload.to_vec()).await?;
+            assert!(!cipher.windows(6).any(|s| s == b"opaque"));
+            assert_eq!(
+                open(s.key(), cipher.clone()).unwrap().text("mailboxId"),
+                "primary"
+            );
+            let mut d = Device {
+                id,
+                owner: "o".into(),
+                session: "session".into(),
+                cursor: 0,
+                account: account.into(),
+                zone: "Europe/Zagreb".into(),
+                encrypted: cipher,
+            };
+            s.patch_preferences("o", &Doc::parse(r#"{"notifications":"all"}"#).unwrap())
+                .await
+                .unwrap();
+            let key = store::message_key("o", account, "INBOX", 7, "42");
+            let mut m=Doc::parse(r#"{"_owner":"o","_account":"me@example.test","id":"42","uidValidity":7,"folder":"INBOX","date":"2026-01-01T00:00:00Z","unread":true,"subject":"private subject"}"#).unwrap();
+            m.set("key", &key);
+            let mut change = store::Change::put("msg", &key, m);
+            change.arrival = true;
+            let seq = store::write("o")
+                .await
+                .commit(&mut db, account, "imap", "", &mut [change])
+                .await
+                .unwrap();
+            for (code, expected, cursor) in [(500, 1, 0), (201, 1, seq), (201, 0, seq), (410, 1, 0)]
+            {
+                if code == 410 {
+                    d.cursor = 0;
+                }
+
+                let counter = std::cell::Cell::new(0);
+                s.push_device(&d, subject, async |url, headers, bytes| {
+                    assert_eq!(url, sub.endpoint);
+                    assert_eq!(bytes.len(), 4096);
+                    assert!(!bytes.windows(15).any(|s| s == b"private subject"));
+                    for h in [
+                        ("TTL", "300"),
+                        ("Urgency", "normal"),
+                        ("Content-Encoding", "aes128gcm"),
+                        ("Topic", &key[..32]),
+                    ] {
+                        assert!(headers.contains(&h));
+                    }
+                    assert!(
+                        headers
+                            .iter()
+                            .any(|(k, v)| *k == "Authorization" && v.starts_with("vapid t="))
+                    );
+                    counter.set(counter.get() + 1);
+                    Ok(code)
+                })
+                .await
+                .unwrap();
+                assert_eq!(counter.get(), expected);
+                let count = sql::devices(&mut db, "o", account, |r| {
+                    assert_eq!(r.cursor, cursor);
+                    d.cursor = r.cursor;
+                    assert_eq!(r.error.is_empty(), code != 500);
+                    if code == 500 {
+                        assert!(r.next_attempt.0 > now().0 + 50_000_000);
+                    }
+                })
+                .await?;
+                assert_eq!(count, u32::from(code != 410));
+            }
+            s.save_push_device("o", "session", &registration, "primary")
+                .await
+                .unwrap();
+            crate::db::auth::logout(&mut db, "session").await?;
+            s.run_push().await.unwrap();
+            assert!(s.push_devices("o").await.unwrap().is_empty());
+            Ok(())
+        });
     }
     #[test]
     fn quiet_hours_and_validation() -> Result<()> {

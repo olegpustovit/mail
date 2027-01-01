@@ -461,7 +461,7 @@ fn advertised(ehlo: &str, name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
 
@@ -604,6 +604,22 @@ mod tests {
             self.commands.borrow_mut().push(b.to_vec());
             Ok(())
         }
+    }
+    pub(crate) async fn accept(mail: Outgoing) {
+        let c = client("gmail", &mail.from);
+        let peer = Peer::new();
+        let commands = peer.commands.clone();
+        c.send_with(mail, None, async |_, _| Ok(peer), Peer::upgrade)
+            .await
+            .unwrap();
+        assert_eq!(
+            commands
+                .borrow()
+                .iter()
+                .filter(|b| b.as_slice() == b"DATA\r\n")
+                .count(),
+            1
+        );
     }
     fn saver(copies: Rc<RefCell<Vec<Vec<u8>>>>) -> SaveSent {
         Box::new(move |raw| {

@@ -133,22 +133,22 @@ impl Writer<'_> {
         }
         Ok(())
     }
-    pub async fn restore<T>(
+    pub async fn restore<T: std::marker::Send + 'static>(
         &mut self,
         db: &mut Pg,
         account: &str,
         id: &str,
-        mut decode: impl FnMut(&[u8]) -> Result<T>,
+        decode: impl FnOnce(Vec<u8>) -> Result<T> + std::marker::Send + 'static,
     ) -> Result<T> {
-        let mut message = Err(Error::Missing);
+        let mut bytes = None;
         sql::restorable(db, id, self.owner, account, |r| {
-            message = r
-                .payload
-                .ok_or(Error::Invalid("invalid encrypted mail"))
-                .and_then(&mut decode)
+            bytes = r.payload.map(<[u8]>::to_vec);
         })
         .await?;
-        let message = message?;
+        let bytes = bytes.ok_or(Error::Missing)?;
+        let message = mote::rt::blocking(move || decode(bytes))
+            .await
+            .map_err(|_| Error::Invalid("decode unavailable"))??;
         sql::restore(db, id, self.owner, account).await?;
         Ok(message)
     }

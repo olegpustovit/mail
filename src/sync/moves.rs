@@ -467,6 +467,98 @@ pub(super) mod tests {
         job.unwrap()
     }
     #[test]
+    fn indefinite_snooze_and_wake_after_restart() {
+        pg::test::run(async |schema| {
+            pg::configure(schema.url().to_owned().leak(), 2);
+            let mut db = schema.connect().await?;
+            pg::migrate(&mut db, crate::db::MIGRATIONS).await?;
+            sql::insert_move(
+                &mut db,
+                "move",
+                "owner",
+                "account",
+                "web",
+                "tx",
+                "snooze",
+                "INBOX",
+                "1",
+                42,
+                "Snoozed",
+                "",
+                "",
+                0,
+                "$terminalmail_test",
+                None,
+                "moving",
+                "",
+                false,
+                false,
+                Some(Timestamp(0)),
+                "",
+                Timestamp(0),
+                None,
+            )
+            .await?;
+            let (mut mail, _) = peer(&[
+                DEST,
+                "* 3 FETCH (UID 3 FLAGS ($terminalmail_test))\r\n",
+                INBOX,
+                "* SEARCH\r\n",
+            ])
+            .await;
+            reload().await.advance(&mut mail).await.unwrap();
+            let job = reload().await;
+            assert_eq!(job.state, "snoozed");
+            assert_eq!(job.next, None);
+            assert_eq!(sql::due_move(&mut db, |_| panic!()).await?, 0);
+            assert_eq!(
+                sql::reschedule(
+                    &mut db,
+                    "move",
+                    "other",
+                    "account",
+                    Some(Timestamp(0)),
+                    |_| panic!()
+                )
+                .await?,
+                0
+            );
+            sql::reschedule(
+                &mut db,
+                "move",
+                "owner",
+                "account",
+                Some(Timestamp(0)),
+                |_| {},
+            )
+            .await?;
+            assert_eq!(
+                sql::due_move(&mut db, |r| assert_eq!(r.state, "snoozed")).await?,
+                1
+            );
+            sql::wake(&mut db, "move", "owner", "account", "INBOX", false).await?;
+            let (mut mail, log) = peer(&[
+                INBOX,
+                "* 1 FETCH (UID 5 FLAGS ($terminalmail_testr))\r\n",
+                DEST,
+                "* SEARCH\r\n",
+                INBOX,
+                "",
+                INBOX,
+                "",
+                INBOX,
+                "",
+            ])
+            .await;
+            reload().await.advance(&mut mail).await.unwrap();
+            assert!(log.borrow().contains(r"UID STORE 5 -FLAGS.SILENT (\Seen)"));
+            assert!(!log.borrow().contains("UID MOVE"));
+            assert_eq!(reload().await.state, "awake");
+            assert_eq!(sql::due_move(&mut db, |_| panic!()).await?, 0);
+            Ok(())
+        });
+    }
+    #[test]
     fn lost_move_and_interrupted_return_cleanup() {
         pg::test::run(async |schema| {
             pg::configure(schema.url().to_owned().leak(), 2);

@@ -14,12 +14,12 @@ mod writer;
 
 pub use crate::db::{Timestamp, store as sql};
 pub use doc::{Doc, identity, message_key, outbox_key};
-pub use jobs::{Arrival, Delivery, Device, Send, check_rename, finish_send, push_window};
+pub use jobs::{Delivery, Device, Send, check_rename, finish_send, push_window};
 pub use journal::{Change, activity, bootstrap, cursor, recover};
 pub use migrations::migrate;
 use mote_pg::{self as pg, Pg};
 pub use moves::decorate_moves;
-pub use preferences::{preferences, validate_preferences, validate_rule};
+pub use preferences::{preferences, validate_rule};
 pub use renames::{Rename, remap_sources};
 pub use rules::{action_enabled, matches_rule, rule_digest, rule_job};
 pub use search::{Search, mirror_search};

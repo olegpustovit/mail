@@ -220,6 +220,7 @@ impl Service {
     pub async fn retry_rename(&self, owner: &str, id: &str) -> Result<()> {
         let account = self.account(owner).await?;
         sql::retry_rename(&mut *pg::get().await?, id, owner, &account).await?;
+        self.wake_jobs();
         Ok(())
     }
     pub async fn cancel_rename(&self, owner: &str, id: &str) -> Result<()> {

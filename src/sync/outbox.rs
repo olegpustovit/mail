@@ -390,16 +390,13 @@ impl Service {
     }
     pub async fn restore_uncertain(&self, owner: &str, id: &str) -> Result<Doc> {
         let account = self.account(owner).await?;
-        let _writer = store::write(owner).await;
-        let mut data = None;
-        sql::restorable(&mut *pg::get().await?, id, owner, &account, |r| {
-            data = r.payload.map(<[u8]>::to_vec)
-        })
-        .await?;
         let key = *self.key();
-        let data = data.ok_or(store::Error::Missing)?;
-        let mut d = rt::blocking(move || open(&key, data)).await??;
-        sql::restore(&mut *pg::get().await?, id, owner, &account).await?;
+        let mut d = store::write(owner)
+            .await
+            .restore(&mut *pg::get().await?, &account, id, move |bytes| {
+                open(&key, bytes)
+            })
+            .await?;
         d.set("transactionId", "");
         d.set("sendAt", ZERO);
         Ok(d)
@@ -525,8 +522,74 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    pub(in crate::sync) async fn service(schema: &pg::test::Schema) -> Service {
+        pg::configure(schema.url().to_owned().leak(), 3);
+        let mut db = schema.connect().await.unwrap();
+        pg::migrate(&mut db, crate::db::MIGRATIONS).await.unwrap();
+        let key = [5; 32];
+        let auth =
+            auth::Service::new("https://mail.example.test", &mime::BASE64.encode(&key)).unwrap();
+        crate::db::auth::save_primary(
+            &mut db,
+            "o",
+            "me@example.test",
+            &auth::seal(&key, b"o", b"fixture"),
+            "gen",
+        )
+        .await
+        .unwrap();
+        Service::init(Rc::new(auth), key)
+    }
+    #[test]
+    fn lost_smtp_checkpoint_never_requeues_and_restore_is_explicit() {
+        pg::test::run(async |schema| {
+            let s = service(schema).await;
+            let mut db = schema.connect().await?;
+            let send = Doc::parse(
+                r#"{"to":["test@example.test"],"body":"private text","transactionId":"tx"}"#,
+            )
+            .unwrap();
+            let start = now();
+            let receipt = s.schedule("o", send.clone()).await.unwrap();
+            let id = receipt.text("id");
+            assert_eq!(id, store::outbox_key("o", "tx"));
+            assert!(
+                Service::parse_timestamp(&receipt.text("sendAt")).unwrap().0
+                    >= start.0 + 10_000_000
+            );
+            assert_eq!(sql::due_send(&mut db, |_| panic!()).await?, 0);
+            db.batch("UPDATE mail_outbox SET send_at='epoch'").await?;
+            assert_eq!(
+                sql::claim_send(&mut db, &id, |r| {
+                    assert_eq!(r.status, "sending");
+                    assert!(!r.payload.unwrap().windows(7).any(|s| s == b"private"));
+                })
+                .await?,
+                1
+            );
+            assert!(s.cancel_send("o", &id).await.is_err());
+            let stored = s.outbox_message("o", &id).await.unwrap();
+            smtp::tests::accept(outgoing(&stored, "me@example.test".into()).unwrap()).await;
+            // DATA was accepted; no final status made it to PostgreSQL.
+            store::start(schema.url()).await.unwrap();
+            assert_eq!(
+                s.schedule("o", send).await.unwrap().text("status"),
+                "uncertain"
+            );
+            assert_eq!(sql::due_send(&mut db, |_| panic!()).await?, 0);
+            for _ in 0..2 {
+                let m = s.restore_uncertain("o", &id).await.unwrap();
+                assert_eq!(m.text("transactionId"), "");
+                assert_eq!(m.text("sendAt"), ZERO);
+                assert_eq!(m.text("body"), "private text");
+            }
+            assert!(s.outbox("o").await.unwrap().is_empty());
+            assert_eq!(sql::claim_send(&mut db, &id, |_| panic!()).await?, 0);
+            Ok(())
+        });
+    }
     #[test]
     fn go_encrypted_send_and_validation() -> Result<()> {
         let raw=data_encoding::BASE64URL_NOPAD.decode(b"BAQEBAQEBAQEBAQE9C492-T29NPSRpuHiTAbBpCL0uBIKxBPgj883Wgyqv-D6u4dOK_L6CqiOSAbvPecu1uQT43cu8YQGTdG0w").unwrap();
