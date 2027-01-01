@@ -218,7 +218,7 @@ impl Query {
         for chunk in boxes.chunks(2) {
             let first = self.one(caller, &chunk[0], boxes.len() > 1);
             if let Some(second) = chunk.get(1) {
-                let (a, b) = task::both(first, self.one(caller, second, true)).await;
+                let (a, b) = Box::pin(task::both(first, self.one(caller, second, true))).await;
                 pages.extend([a, b]);
             } else {
                 pages.push(first.await);

@@ -163,7 +163,7 @@ fn list(boxes: &[auth::Mailbox], owner: &str) -> String {
 }
 
 async fn run(name: &'static str, call: Call<Caller>) -> ToolResult {
-    let work = dispatch(name, call.subject, call.args.raw());
+    let work = Box::pin(dispatch(name, call.subject, call.args.raw()));
     match rt::timeout(Duration::from_secs(60), work).await {
         Ok(Ok(text)) => ToolResult::text(text),
         Ok(Err(message)) => ToolResult::error(message),
@@ -223,7 +223,7 @@ async fn dispatch(name: &'static str, caller: Option<Caller>, raw: &str) -> Resu
         return tools::read(name, &args, &info, &mut account).await;
     }
     // Dropping the request must not abandon SMTP DATA, Sent filing or an IMAP mutation.
-    finish(async move { tools::write(name, args, info, account, mail).await }).await
+    finish(Box::pin(tools::write(name, args, info, account, mail))).await
 }
 async fn finish(work: impl Future<Output = Result<String>> + 'static) -> Result<String> {
     let live = rt::live();
