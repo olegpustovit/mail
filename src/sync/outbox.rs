@@ -46,14 +46,45 @@ pub(super) fn next_year(ts: Timestamp) -> Timestamp {
 impl Service {
     /// Accept Go RFC3339 timestamps; PostgreSQL stores whole microseconds.
     pub fn parse_timestamp(text: &str) -> Result<Timestamp> {
-        use std::sync::LazyLock;
-        static RFC: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
-            regex_lite::Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:[.,]([0-9]+))?(?:Z|([+-])([0-9]{2}):([0-9]{2}))$").unwrap()
-        });
         let invalid = || Error::Invalid("invalid timestamp");
-        let c = RFC.captures(text).ok_or_else(invalid)?;
-        let num = |n: usize| c.get(n).map_or(0, |m| m.as_str().parse::<i64>().unwrap());
-        let (y, m, d, h, min, s) = (num(1), num(2), num(3), num(4), num(5), num(6));
+        // Matches a shape where 0 stands for any digit, and returns its numbers.
+        fn take<const N: usize>(text: &mut &[u8], shape: &[u8]) -> Option<[i64; N]> {
+            let (head, rest) = text.split_at_checked(shape.len())?;
+            let (mut out, mut i) = ([0; N], 0);
+            for (&b, &s) in head.iter().zip(shape) {
+                if s == b'0' && b.is_ascii_digit() {
+                    out[i] = out[i] * 10 + i64::from(b - b'0');
+                } else if s == b && b != b'0' {
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            *text = rest;
+            Some(out)
+        }
+        let mut rest = text.as_bytes();
+        let [y, m, d, h, min, s] = take(&mut rest, b"0000-00-00T00:00:00").ok_or_else(invalid)?;
+        let mut fraction = 0;
+        if let [b'.' | b',', digits @ ..] = rest {
+            let n = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+            if n == 0 {
+                return Err(invalid());
+            }
+            for i in 0..6 {
+                let digit = digits[..n].get(i).map_or(0, |b| i64::from(b - b'0'));
+                fraction = fraction * 10 + digit;
+            }
+            rest = &digits[n..];
+        }
+        let (sign, [zone_h, zone_m]) = match rest {
+            b"Z" => (1, [0, 0]),
+            [sign @ (b'+' | b'-'), zone @ ..] if zone.len() == 5 => (
+                if *sign == b'-' { -1 } else { 1 },
+                take(&mut { zone }, b"00:00").ok_or_else(invalid)?,
+            ),
+            _ => return Err(invalid()),
+        };
         let lengths = [
             31,
             28 + i64::from(leap(y)),
@@ -74,8 +105,8 @@ impl Service {
             || h > 23
             || min > 59
             || s > 59
-            || num(9) > 23
-            || num(10) > 59
+            || zone_h > 23
+            || zone_m > 59
         {
             return Err(invalid());
         }
@@ -86,16 +117,7 @@ impl Service {
             + d
             - 1
             - 730119;
-        let offset = (num(9) * 60 + num(10))
-            * if c.get(8).is_some_and(|s| s.as_str() == "-") {
-                -1
-            } else {
-                1
-            };
-        let fraction = c.get(7).map_or(0, |v| {
-            let f = &v.as_str()[..v.len().min(6)];
-            f.parse::<i64>().unwrap() * 10i64.pow(6 - f.len() as u32)
-        });
+        let offset = sign * (zone_h * 60 + zone_m);
         Ok(Timestamp(
             (((days * 24 + h) * 60 + min - offset) * 60 + s) * 1_000_000 + fraction,
         ))

@@ -71,6 +71,8 @@ pub struct Search<'a> {
     pub query: &'a str,
     pub offset: i64,
     pub limit: i64,
+    /// Counting reads every match, so ask only when the folder's own total does not answer.
+    pub count: bool,
 }
 
 pub async fn mirror_search(
@@ -112,17 +114,19 @@ pub async fn mirror_search(
         .as_ref()
         .map(|v| v.iter().map(String::as_str).collect::<Vec<_>>());
     let mut total = 0;
-    sql::mirror_count(
-        db,
-        owner,
-        account,
-        folder,
-        addresses.as_deref(),
-        &keys,
-        &patterns,
-        |r| total = r.total,
-    )
-    .await?;
+    if search.count {
+        sql::mirror_count(
+            db,
+            owner,
+            account,
+            folder,
+            addresses.as_deref(),
+            &keys,
+            &patterns,
+            |r| total = r.total,
+        )
+        .await?;
+    }
     sql::mirror_page(
         db,
         owner,

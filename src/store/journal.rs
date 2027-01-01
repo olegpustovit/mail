@@ -364,12 +364,10 @@ pub async fn bootstrap(
     owner: &str,
     account: &str,
     folders: impl FnMut(sql::Document<'_>),
-    messages: impl FnMut(sql::Message<'_>),
     status: impl FnMut(sql::Document<'_>),
 ) -> Result<i64> {
     let seq = cursor(db, owner, account).await?;
     sql::folders(db, owner, account, folders).await?;
-    sql::history(db, owner, account, None, "", messages).await?;
     sql::status(db, owner, account, status).await?;
     Ok(seq)
 }

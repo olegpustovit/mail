@@ -6,6 +6,31 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default)]
 pub struct Doc(BTreeMap<String, String>);
 
+/// Appends a stored document without its private underscore fields.
+pub fn write_public(out: &mut Vec<u8>, raw: &str) -> Result<()> {
+    let start = out.len();
+    json::object(raw.as_bytes(), |key, v| {
+        if !key.starts_with('_') {
+            out.push(if out.len() == start { b'{' } else { b',' });
+            crate::imap::json_string(out, key);
+            out.push(b':');
+            match v {
+                Val::Str(s) => crate::imap::json_string(out, &s),
+                Val::Num(n) | Val::Raw(n) => out.extend_from_slice(n.as_bytes()),
+                Val::Null => out.extend_from_slice(b"null"),
+                Val::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
+            }
+        }
+        true
+    })
+    .ok_or(Error::Invalid("invalid mail document"))?;
+    if out.len() == start {
+        out.push(b'{')
+    }
+    out.push(b'}');
+    Ok(())
+}
+
 pub(super) fn quote(text: &str) -> String {
     let mut out = vec![];
     crate::imap::json_string(&mut out, text);
@@ -174,4 +199,22 @@ pub fn message_key(owner: &str, account: &str, folder: &str, validity: u32, uid:
 }
 pub fn outbox_key(owner: &str, transaction: &str) -> String {
     hash(format!("{owner}\0{transaction}").as_bytes())
+}
+
+#[test]
+fn public_writer_hides_private_fields() {
+    for (raw, want) in [
+        ("{}", "{}"),
+        (r#"{"_a":1}"#, "{}"),
+        (
+            r#"{"_a":1,"b":"é\n\"","c":[1,{"_d":2}],"e":null,"f":true,"_z":"x"}"#,
+            r#"{"b":"é\n\"","c":[1,{"_d":2}],"e":null,"f":true}"#,
+        ),
+    ] {
+        let mut out = b"x".to_vec();
+        write_public(&mut out, raw).unwrap();
+        assert_eq!(out, format!("x{want}").as_bytes());
+        assert_eq!(Doc::parse(raw).unwrap().public_json(), want);
+    }
+    assert!(write_public(&mut vec![], "[").is_err());
 }

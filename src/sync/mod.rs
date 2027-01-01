@@ -113,6 +113,7 @@ struct Inner {
     owners: RefCell<HashMap<String, Rc<State>>>,
     push: RefCell<Option<String>>,
     jobs: Signal,
+    due: mote::task::State<[bool; 3]>,
     stopping: Signal,
     stopped: Cell<bool>,
     tasks: Cell<usize>,
@@ -158,8 +159,20 @@ pub struct SyncHealth {
 pub struct Bootstrap {
     pub cursor: i64,
     pub folders: Vec<Doc>,
-    pub messages: Vec<Doc>,
     pub status: Doc,
+}
+/// Messages as JSON, ready to send, without their bodies.
+#[derive(Default)]
+pub struct Page {
+    pub json: Vec<u8>,
+    pub rows: usize,
+    last: String,
+}
+impl Page {
+    /// Where the next page starts.
+    pub fn last(&self) -> Result<Doc> {
+        Ok(Doc::parse(&self.last)?)
+    }
 }
 #[derive(Default)]
 pub struct SearchPage {
@@ -267,21 +280,18 @@ impl Service {
     }
     pub async fn bootstrap(&self, scope: &str, account: &str) -> Result<Bootstrap> {
         let mut folders = Rows::default();
-        let mut messages = Rows::default();
         let mut status = Err(store::Error::Missing);
         let cursor = store::bootstrap(
             &mut *pg::get().await?,
             scope,
             account,
             |r| folders.add(r.data.0),
-            |r| messages.add(r.data.0),
             |r| status = Doc::parse(r.data.0),
         )
         .await?;
         Ok(Bootstrap {
             cursor,
             folders: folders.finish()?,
-            messages: messages.finish()?,
             status: status?,
         })
     }
@@ -289,15 +299,25 @@ impl Service {
         &self,
         scope: &str,
         account: &str,
-        before: Option<Timestamp>,
-        key: &str,
-    ) -> Result<Vec<Doc>> {
-        let mut rows = Rows::default();
-        sql::history(&mut *pg::get().await?, scope, account, before, key, |r| {
-            rows.add(r.data.0)
+        (before, key): (Option<Timestamp>, &str),
+        take: usize,
+        (prefix, suffix): (&str, &str),
+    ) -> Result<Page> {
+        let mut page = Page::default();
+        let mut error = None;
+        let db = &mut *pg::get().await?;
+        sql::history(db, scope, account, before, key, take as i64, |r| {
+            page.rows += 1;
+            page.last.clear();
+            page.last.push_str(r.data.0);
+            page.json.extend_from_slice(prefix.as_bytes());
+            if let Err(e) = store::write_public(&mut page.json, r.data.0) {
+                error = Some(e)
+            }
+            page.json.extend_from_slice(suffix.as_bytes());
         })
         .await?;
-        rows.finish()
+        error.map_or(Ok(page), |e| Err(e.into()))
     }
     pub async fn history_missing(&self, scope: &str, account: &str, cursor: i64) -> Result<bool> {
         let mut missing = false;
@@ -388,26 +408,20 @@ impl Service {
         &self,
         scope: &str,
         account: &str,
-        folder: &str,
-        query: &str,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<Doc>, i64)> {
-        self.wait_ready(scope).await?;
-        let mut rows = Rows::default();
-        let count = store::mirror_search(
-            &mut *pg::get().await?,
-            scope,
-            account,
-            store::Search {
-                folder,
-                query,
-                limit: limit.clamp(1, 2000),
-                offset: offset.max(0),
-            },
-            |r| rows.add(r.data.0),
-        )
+        search: store::Search<'_>,
+    ) -> Result<(Vec<u8>, i64)> {
+        let mut out = Vec::new();
+        let mut error = None;
+        let db = &mut *pg::get().await?;
+        let count = store::mirror_search(db, scope, account, search, |r| {
+            if !out.is_empty() {
+                out.push(b',')
+            }
+            if let Err(e) = store::write_public(&mut out, r.data.0) {
+                error = Some(e)
+            }
+        })
         .await?;
-        Ok((rows.finish()?, count))
+        error.map_or(Ok((out, count)), |e| Err(e.into()))
     }
 }

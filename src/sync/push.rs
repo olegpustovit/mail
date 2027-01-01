@@ -663,6 +663,20 @@ mod tests {
                 .unwrap();
             assert!(!device.json().contains("opaque"));
             let id = device.text("id");
+            sql::due_devices(&mut db, |_| panic!("no news yet")).await?;
+            s.patch_preferences("o", &Doc::parse(r#"{"notifications":"all"}"#).unwrap())
+                .await
+                .unwrap();
+            let key = store::message_key("o", account, "INBOX", 7, "42");
+            let mut m=Doc::parse(r#"{"_owner":"o","_account":"me@example.test","id":"42","uidValidity":7,"folder":"INBOX","date":"2026-01-01T00:00:00Z","unread":true,"subject":"private subject"}"#).unwrap();
+            m.set("key", &key);
+            let mut change = store::Change::put("msg", &key, m);
+            change.arrival = true;
+            let seq = store::write("o")
+                .await
+                .commit(&mut db, account, "imap", "", &mut [change])
+                .await
+                .unwrap();
             let mut cipher = vec![];
             sql::due_devices(&mut db, |r| cipher = r.payload.to_vec()).await?;
             assert!(!cipher.windows(6).any(|s| s == b"opaque"));
@@ -679,19 +693,6 @@ mod tests {
                 zone: "Europe/Zagreb".into(),
                 encrypted: cipher,
             };
-            s.patch_preferences("o", &Doc::parse(r#"{"notifications":"all"}"#).unwrap())
-                .await
-                .unwrap();
-            let key = store::message_key("o", account, "INBOX", 7, "42");
-            let mut m=Doc::parse(r#"{"_owner":"o","_account":"me@example.test","id":"42","uidValidity":7,"folder":"INBOX","date":"2026-01-01T00:00:00Z","unread":true,"subject":"private subject"}"#).unwrap();
-            m.set("key", &key);
-            let mut change = store::Change::put("msg", &key, m);
-            change.arrival = true;
-            let seq = store::write("o")
-                .await
-                .commit(&mut db, account, "imap", "", &mut [change])
-                .await
-                .unwrap();
             for (code, expected, cursor) in [(500, 1, 0), (201, 1, seq), (201, 0, seq), (410, 1, 0)]
             {
                 if code == 410 {

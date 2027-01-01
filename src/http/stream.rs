@@ -41,21 +41,34 @@ impl Mail<'_> {
     pub(super) async fn history(&self, c: &mut Ctx, q: &Params) -> Result<Reply> {
         let (before, key) =
             history_cursor(q.get("before")).ok_or_else(|| bad("invalid_history_cursor"))?;
-        let messages = self
+        let page = self
             .s
-            .history(self.scope, self.account, before, &key)
+            .history(self.scope, self.account, (before, &key), PAGE, HISTORY)
             .await?;
-        let next = messages.last().map(next_cursor).unwrap_or_default();
-        let tail = format!(
-            r#"],"next":"{next}","complete":{}}}"#,
-            messages.len() < 2000
-        );
-        Ok(array(c, r#"{"messages":["#, messages, tail))
+        let mut w = Writer::new(c, false);
+        let (s, scope, account) = self.streamed();
+        Ok(Reply {
+            status: 200,
+            ctype: "application/json",
+            extra: "",
+            body: Body::Stream(Box::pin(async move {
+                w.send(br#"{"messages":["#.to_vec()).await?;
+                let (rows, last) = w.pages(&s, &scope, &account, page, 2000, HISTORY).await?;
+                let next = last.as_ref().map(next_cursor).unwrap_or_default();
+                let tail = format!(r#"],"next":"{next}","complete":{}}}"#, rows < 2000);
+                w.finish(tail.into()).await
+            })),
+        })
     }
     pub(super) async fn bootstrap(&self, r: &Req<'_>, c: &mut Ctx) -> Result<Reply> {
         self.s.start(self.scope).await?;
         let batch = self.s.bootstrap(self.scope, self.account).await?;
         let prefs = self.s.preferences(self.scope).await?;
+        // The changes after batch.cursor follow on the stream, so later pages may already hold them.
+        let page = self
+            .s
+            .history(self.scope, self.account, (None, ""), PAGE, BOOTSTRAP)
+            .await?;
         let gzip = r
             .header("Accept-Encoding")
             .is_some_and(|s| s.contains("gzip"));
@@ -63,13 +76,21 @@ impl Mail<'_> {
             c.header("Content-Encoding", "gzip");
             c.header("Vary", "Accept-Encoding")
         }
-        let out = c.stream();
+        let mut w = Writer::new(c, gzip);
+        let (s, scope, account) = self.streamed();
         Ok(Reply {
             status: 200,
             ctype: "application/x-ndjson",
             extra: "",
-            body: Body::Stream(Box::pin(bootstrap(out, batch, prefs, gzip))),
+            body: Body::Stream(Box::pin(async move {
+                w.send(head(&batch, &prefs)).await?;
+                w.pages(&s, &scope, &account, page, 2000, BOOTSTRAP).await?;
+                w.finish(ready(batch.cursor)).await
+            })),
         })
+    }
+    fn streamed(&self) -> (Service, String, String) {
+        (self.s.clone(), self.scope.into(), self.account.into())
     }
     pub(super) async fn stream(&self, r: &Req<'_>, c: &mut Ctx, q: &Params) -> Result<Reply> {
         let watch = self.s.watch(self.scope)?;
@@ -150,33 +171,94 @@ async fn events(
     }
     Ok(())
 }
-fn records(batch: sync::Bootstrap, prefs: Doc) -> impl Iterator<Item = String> {
-    let sync::Bootstrap {
-        cursor,
-        folders,
-        messages,
-        status,
-    } = batch;
-    std::iter::once_with(move || {
-        format!(
-            r#"{{"type":"bootstrap","syncId":{cursor},"status":{},"prefs":{}}}"#,
-            status.public_json(),
-            prefs.public_json()
-        )
-    })
-    .chain(
-        folders
-            .into_iter()
-            .map(|d| format!(r#"{{"type":"folder","folder":{}}}"#, d.public_json())),
-    )
-    .chain(
-        messages
-            .into_iter()
-            .map(|d| format!(r#"{{"type":"msg","message":{}}}"#, d.public_json())),
-    )
-    .chain(std::iter::once(format!(
-        r#"{{"type":"ready","syncId":{cursor}}}"#
-    )))
+// Messages held in memory at a time, whatever the size of the mailbox.
+const PAGE: usize = 250;
+const HISTORY: (&str, &str) = (",", "");
+const BOOTSTRAP: (&str, &str) = (r#"{"type":"msg","message":"#, "}\n");
+
+fn head(batch: &sync::Bootstrap, prefs: &Doc) -> Vec<u8> {
+    let mut out = format!(
+        "{{\"type\":\"bootstrap\",\"syncId\":{},\"status\":{},\"prefs\":{}}}\n",
+        batch.cursor,
+        batch.status.public_json(),
+        prefs.public_json()
+    );
+    for d in &batch.folders {
+        out.push_str(r#"{"type":"folder","folder":"#);
+        out.push_str(&d.public_json());
+        out.push_str("}\n");
+    }
+    out.into()
+}
+fn ready(cursor: i64) -> Vec<u8> {
+    format!("{{\"type\":\"ready\",\"syncId\":{cursor}}}\n").into()
+}
+struct Writer {
+    out: Out,
+    gzip: Option<GzEncoder<Vec<u8>>>,
+}
+impl Writer {
+    fn new(c: &Ctx, gzip: bool) -> Self {
+        Self {
+            out: c.stream(),
+            gzip: gzip.then(|| GzEncoder::new(Vec::new(), Compression::fast())),
+        }
+    }
+    async fn send(&mut self, mut data: Vec<u8>) -> io::Result<()> {
+        if let Some(mut gz) = self.gzip.take() {
+            let (gz, packed) = rt::blocking(move || {
+                gz.write_all(&data)?;
+                let packed = std::mem::take(gz.get_mut());
+                io::Result::Ok((gz, packed))
+            })
+            .await??;
+            self.gzip = Some(gz);
+            data = packed;
+        }
+        for chunk in data.chunks(64 << 10) {
+            self.out.send(chunk).await?
+        }
+        Ok(())
+    }
+    async fn finish(mut self, tail: Vec<u8>) -> io::Result<()> {
+        self.send(tail).await?;
+        if let Some(gz) = self.gzip.take() {
+            self.out.send(&gz.finish()?).await?
+        }
+        Ok(())
+    }
+    /// Sends pages until limit, holding no database connection while the client reads.
+    async fn pages(
+        &mut self,
+        s: &Service,
+        scope: &str,
+        account: &str,
+        mut page: sync::Page,
+        limit: usize,
+        wrap: (&str, &str),
+    ) -> io::Result<(usize, Option<Doc>)> {
+        let mut rows = 0;
+        let mut last = None;
+        while page.rows > 0 {
+            let mut json = std::mem::take(&mut page.json);
+            if rows == 0 && wrap == HISTORY {
+                json[0] = b' ' // no comma before the first
+            }
+            rows += page.rows;
+            let d = page.last().map_err(io::Error::other)?;
+            self.send(json).await?;
+            if page.rows < PAGE || rows >= limit {
+                return Ok((rows, Some(d)));
+            }
+            let date = Service::parse_timestamp(&d.text("date")).map_err(io::Error::other)?;
+            page = s
+                .history(scope, account, (Some(date), &d.text("key")), PAGE, wrap)
+                .await
+                .map_err(io::Error::other)?;
+            last = Some(d);
+        }
+        Ok((rows, last))
+    }
 }
 pub(super) fn array(c: &Ctx, head: &'static str, docs: Vec<Doc>, tail: String) -> Reply {
     let items = docs.into_iter().enumerate().map(|(i, d)| {
@@ -193,21 +275,16 @@ pub(super) fn array(c: &Ctx, head: &'static str, docs: Vec<Doc>, tail: String) -
         status: 200,
         ctype: "application/json",
         extra: "",
-        body: Body::Stream(Box::pin(write_lines(c.stream(), lines, false))),
+        body: Body::Stream(Box::pin(write_lines(c.stream(), lines))),
     }
-}
-async fn bootstrap(out: Out, batch: sync::Bootstrap, prefs: Doc, gzip: bool) -> io::Result<()> {
-    write_lines(out, records(batch, prefs), gzip).await
 }
 async fn write_lines(
     out: Out,
     lines: impl Iterator<Item = String> + Send + 'static,
-    gzip: bool,
 ) -> io::Result<()> {
     let mut lines = lines.peekable();
-    let mut encoder = gzip.then(|| GzEncoder::new(Vec::new(), Compression::default()));
     loop {
-        let (remaining, next, bytes) = rt::blocking(move || -> io::Result<_> {
+        let (remaining, bytes) = rt::blocking(move || {
             let mut chunk = Vec::new();
             for line in lines.by_ref() {
                 chunk.extend_from_slice(line.as_bytes());
@@ -216,26 +293,15 @@ async fn write_lines(
                     break;
                 }
             }
-            let done = lines.peek().is_none();
-            if let Some(mut gz) = encoder.take() {
-                gz.write_all(&chunk)?;
-                chunk = if done {
-                    gz.finish()?
-                } else {
-                    let data = std::mem::take(gz.get_mut());
-                    encoder = Some(gz);
-                    data
-                };
-            }
-            Ok(((!done).then_some(lines), encoder, chunk))
+            let more = lines.peek().is_some();
+            (more.then_some(lines), chunk)
         })
-        .await??;
+        .await?;
         for chunk in bytes.chunks(64 << 10) {
             out.send(chunk).await?
         }
         let Some(more) = remaining else { return Ok(()) };
         lines = more;
-        encoder = next;
     }
 }
 #[cfg(test)]
@@ -245,20 +311,30 @@ mod tests {
     fn gzip_ndjson_crosses_multiple_worker_chunks() {
         use std::{io::Read, net::TcpListener};
         async fn handler(_: &Req<'_>, c: &mut Ctx) -> Reply {
-            let mut d = Doc::default();
-            d.set("subject", &"a".repeat(4096));
-            d.set("_owner", "secret");
-            let batch = sync::Bootstrap {
-                cursor: 12,
-                folders: vec![],
-                messages: vec![d; 42],
-                status: Doc::default(),
-            };
+            let mut w = Writer::new(c, true);
             Reply {
                 status: 200,
                 ctype: "application/x-ndjson",
                 extra: "",
-                body: Body::Stream(Box::pin(bootstrap(c.stream(), batch, Doc::default(), true))),
+                body: Body::Stream(Box::pin(async move {
+                    let batch = sync::Bootstrap {
+                        cursor: 12,
+                        folders: vec![],
+                        status: Doc::default(),
+                    };
+                    w.send(head(&batch, &Doc::default())).await?;
+                    let raw = format!(r#"{{"subject":"{}","_owner":"secret"}}"#, "a".repeat(4096));
+                    for _ in 0..3 {
+                        let mut page = Vec::new();
+                        for _ in 0..14 {
+                            page.extend_from_slice(BOOTSTRAP.0.as_bytes());
+                            store::write_public(&mut page, &raw).unwrap();
+                            page.extend_from_slice(BOOTSTRAP.1.as_bytes());
+                        }
+                        w.send(page).await?;
+                    }
+                    w.finish(ready(batch.cursor)).await
+                })),
             }
         }
         rt::run(async {
@@ -306,20 +382,16 @@ mod tests {
         let (time, key) = history_cursor(&next_cursor(&d)).unwrap();
         assert_eq!(key, "key");
         assert_eq!(time.unwrap().unix_micros(), 1704196860000000);
-        let lines: Vec<_> = records(
-            sync::Bootstrap {
-                cursor: 3,
-                folders: vec![d.clone()],
-                messages: vec![d],
-                status: Doc::default(),
-            },
-            Doc::default(),
-        )
-        .collect();
-        assert_eq!(lines.len(), 4);
+        let batch = sync::Bootstrap {
+            cursor: 3,
+            folders: vec![d],
+            status: Doc::default(),
+        };
+        let lines = String::from_utf8(head(&batch, &Doc::default())).unwrap();
+        assert_eq!(lines.lines().count(), 2);
         assert!(
             lines
-                .iter()
+                .lines()
                 .all(|l| mote::json::valid(l.as_bytes()) && !l.contains("secret"))
         );
     }

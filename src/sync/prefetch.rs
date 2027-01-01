@@ -18,7 +18,7 @@ impl Service {
             };
             let result = rt::timeout(
                 300 * SECOND,
-                self.owner_work(&owner, async {
+                Box::pin(self.owner_work(&owner, async {
                     let mut rows = vec![];
                     sql::inbox_uncached(&mut *pg::get().await?, &owner, &account, |r| {
                         rows.push(Doc::parse(r.data.0))
@@ -40,7 +40,7 @@ impl Service {
                         }
                     }
                     Ok(())
-                }),
+                })),
             )
             .await;
             if let Ok(Err(e)) = result {

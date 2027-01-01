@@ -182,7 +182,7 @@ fn journal_recovery_and_threading() {
         assert_eq!(cursor(db, "o", "a").await?, 4);
         assert_eq!(sql::thread(db, "o", "a", &thread, |_| {}).await?, 4);
         let mut found = 0;
-        let count=mirror_search(db,"o","a",Search{folder:"INBOX",query:r#"from:test to:x@test.net subject:"Re: <Review>" has:attachment after:1969-12-30 before:1970-01-02"#,offset:0,limit:2},|_|found+=1).await?;
+        let count=mirror_search(db,"o","a",Search{folder:"INBOX",query:r#"from:test to:x@test.net subject:"Re: <Review>" has:attachment after:1969-12-30 before:1970-01-02"#,offset:0,limit:2,count:true},|_|found+=1).await?;
         assert_eq!((count, found), (4, 2));
         assert!(
             mirror_search(
@@ -193,7 +193,8 @@ fn journal_recovery_and_threading() {
                     folder: "*",
                     query: "after:not-a-date",
                     offset: 0,
-                    limit: 2
+                    limit: 2,
+                    count: true,
                 },
                 |_| {}
             )
@@ -977,22 +978,15 @@ fn failed_batch_replays_before_new_write_and_bootstrap() {
             &mut [folder(), Change::put("status", "o", status)],
         )
         .await?;
-        let (mut folders, mut messages, mut status) = (0, 0, 0);
-        let seq = bootstrap(
-            db,
-            "o",
-            "a",
-            |_| folders += 1,
-            |_| messages += 1,
-            |_| status += 1,
-        )
-        .await?;
-        assert_eq!((seq, folders, messages, status), (4, 1, 2, 1));
+        let (mut folders, mut status) = (0, 0);
+        let seq = bootstrap(db, "o", "a", |_| folders += 1, |_| status += 1).await?;
+        assert_eq!((seq, folders, status), (4, 1, 1));
         let mut keys = vec![];
-        sql::history(db, "o", "a", None, "", |m| {
+        sql::history(db, "o", "a", None, "", 2000, |m| {
             keys.push(m.metadata().unwrap().text("key"))
         })
         .await?;
+        assert_eq!(keys.len(), 2);
         assert_eq!(
             sql::history(
                 db,
@@ -1000,6 +994,7 @@ fn failed_batch_replays_before_new_write_and_bootstrap() {
                 "a",
                 Some(Timestamp(-946684800000000)),
                 &keys[0],
+                2000,
                 |r| assert_eq!(r.metadata().unwrap().text("key"), keys[1])
             )
             .await?,

@@ -191,8 +191,8 @@ impl Mail<'_> {
                 if q.get("unread") == "1" {
                     query.push_str(" is:unread")
                 }
-                let (messages, mut total) =
-                    s.mirror_search(o, a, folder, &query, 100, offset).await?;
+                s.wait_ready(o).await?;
+                let mut known = None;
                 let mut unread = 0;
                 let mut partial = false;
                 for d in s.folders(o, a).await? {
@@ -200,19 +200,30 @@ impl Mail<'_> {
                         unread = number(&d, "unread");
                         partial = d.raw("complete") != Some("true");
                         if query.is_empty() {
-                            total = number(&d, "total").into()
+                            known = Some(i64::from(number(&d, "total")))
                         }
                     }
                 }
-                Ok(json(
-                    c,
-                    200,
-                    format!(
-                        r#"{{"emails":{},"total":{total},"unread":{unread},"partial":{partial},"folder":{},"offset":{offset}}}"#,
-                        docs(&messages),
-                        quote(folder)
-                    ),
-                ))
+                let search = store::Search {
+                    folder,
+                    query: &query,
+                    limit: 100,
+                    offset,
+                    count: known.is_none(),
+                };
+                let (messages, count) = s.mirror_search(o, a, search).await?;
+                let total = known.unwrap_or(count);
+                let mut body = Vec::with_capacity(messages.len() + 128);
+                body.extend_from_slice(br#"{"emails":["#);
+                body.extend_from_slice(&messages);
+                drop(messages);
+                write!(
+                    body,
+                    r#"],"total":{total},"unread":{unread},"partial":{partial},"folder":{},"offset":{offset}}}"#,
+                    quote(folder)
+                )
+                .unwrap();
+                Ok(json(c, 200, body))
             }
             "search" => {
                 if query.is_empty() || imap::Query::parse(query).is_err() {

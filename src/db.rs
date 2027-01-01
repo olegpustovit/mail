@@ -6,7 +6,10 @@ use mote_pg::{Error, Param, Pg, Row};
 use std::io;
 
 /// Every file in migrations/, for `mote_pg::migrate`.
-pub const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_legacy.sql"))];
+pub const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_legacy.sql")),
+    (2, include_str!("../migrations/0002_history.sql")),
+];
 
 /// Queries from `src/sql/auth.sql`.
 pub mod auth {
@@ -1174,14 +1177,17 @@ WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprin
         account: &str,
         before: Option<Timestamp>,
         key: &str,
+        take: i64,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND ($3::timestamptz IS NULL OR date<$3 OR (date=$3 AND key>$4)) ORDER BY date DESC,key LIMIT 2000";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2
+AND date<=coalesce($3::timestamptz,'infinity') AND (date<coalesce($3,'infinity') OR key>$4) ORDER BY date DESC,key LIMIT $5::bigint"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),
             before.map_or(Param::Null, |v| Param::TimestampTz(v.0)),
             Param::Text(key),
+            Param::Int8(take),
         ];
         let mut failed = Ok(());
         let rows = db
@@ -2413,6 +2419,55 @@ FROM mail_moves WHERE owner=$1 AND account=$2 AND kind='snooze' AND state='snooz
         Ok(rows)
     }
 
+    pub struct Due {
+        pub rules: bool,
+        pub push: bool,
+        pub mail: bool,
+    }
+
+    impl Due {
+        fn read(mut r: Row<'_>) -> io::Result<Self> {
+            Ok(Self {
+                rules: super::need(r.bool()?, "rules")?,
+                push: super::need(r.bool()?, "push")?,
+                mail: super::need(r.bool()?, "mail")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"rules\":");
+            out.extend_from_slice(if self.rules { b"true" } else { b"false" });
+            out.extend_from_slice(b",\"push\":");
+            out.extend_from_slice(if self.push { b"true" } else { b"false" });
+            out.extend_from_slice(b",\"mail\":");
+            out.extend_from_slice(if self.mail { b"true" } else { b"false" });
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn due(db: &mut Pg, mut row: impl FnMut(Due)) -> Result<u32, Error> {
+        static SQL: &str = r#"SELECT EXISTS(SELECT FROM mail_rule_applications WHERE state='pending' AND (next_attempt IS NULL OR next_attempt<=now()))
+    OR EXISTS(SELECT FROM mail_rule_jobs WHERE state='pending' AND next_attempt<=now()) AS "rules!",
+  EXISTS(SELECT FROM mail_push_devices d WHERE next_attempt<=now() AND (next_attempt<=now()-interval '1 minute'
+    OR EXISTS(SELECT FROM mail_changelog c WHERE c.owner=d.owner AND c.account=d.account AND c.committed AND c.seq>d.cursor)
+    OR NOT EXISTS(SELECT FROM auth a WHERE a.id=d.session AND a.kind='session' AND a.email=split_part(d.owner,chr(10),1) AND a.expires>now()))) AS "push!",
+  EXISTS(SELECT FROM mail_folder_ops WHERE state='pending' AND next_attempt<=now())
+    OR EXISTS(SELECT FROM mail_outbox WHERE status='pending' AND send_at<=now() AND retry_at<=now())
+    OR EXISTS(SELECT FROM mail_moves WHERE state IN ('moving','waking','moved','snoozed','awake','undone') AND next_attempt<=now()) AS "mail!""#;
+        let params = [];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Due::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
     /// Calls `row` for each row and returns how many there were.
     pub async fn due_move(db: &mut Pg, mut row: impl FnMut(Move<'_>)) -> Result<u32, Error> {
         static SQL: &str = r"SELECT id, owner, account, actor, transaction, kind, from_folder, from_uid, from_validity, target, cur_folder, cur_uid, cur_validity, marker, until, state, return_target, undo, cleanup, next_attempt, error, created, expires
@@ -3424,7 +3479,9 @@ FROM mail_push_devices WHERE owner=$1 AND account=$2"#;
     /// Calls `row` for each row and returns how many there were.
     pub async fn due_devices(db: &mut Pg, mut row: impl FnMut(Device<'_>)) -> Result<u32, Error> {
         static SQL: &str = r#"SELECT id, owner, account, session, name, zone, payload, "cursor", next_attempt, error
-FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"#;
+FROM mail_push_devices d WHERE next_attempt<=now() AND (next_attempt<=now()-interval '1 minute'
+    OR EXISTS(SELECT FROM mail_changelog c WHERE c.owner=d.owner AND c.account=d.account AND c.committed AND c.seq>d.cursor)
+    OR NOT EXISTS(SELECT FROM auth a WHERE a.id=d.session AND a.kind='session' AND a.email=split_part(d.owner,chr(10),1) AND a.expires>now())) ORDER BY next_attempt LIMIT 20"#;
         let params = [];
         let mut failed = Ok(());
         let rows = db
@@ -4581,21 +4638,21 @@ OFFSET greatest($8::bigint,0) LIMIT $9"#;
         patterns: &[&str],
         mut row: impl FnMut(MirrorCount),
     ) -> Result<u32, Error> {
-        static SQL: &str = r#"SELECT count(*) AS "total!" FROM mail_messages WHERE owner=$1 AND account=$2 AND ($3::text IS NULL OR folder=$3)
-AND ($4::text[] IS NULL OR data->>'from' ~* ANY($4))
+        static SQL: &str = r#"SELECT count(*) AS "total!" FROM mail_messages CROSS JOIN LATERAL (SELECT CASE WHEN $4::text[] IS NOT NULL OR cardinality($5::text[])>0 THEN mail_messages.data-ARRAY['bodyPlain','bodyHTML','inlineImages'] END AS data OFFSET 0) m WHERE owner=$1 AND account=$2 AND ($3::text IS NULL OR folder=$3)
+AND ($4::text[] IS NULL OR m.data->>'from' ~* ANY($4))
 AND NOT EXISTS (SELECT FROM unnest($5::text[],$6::text[]) f(kind,pattern)
     WHERE (CASE kind
-        WHEN 'from' THEN data->>'from' ~* pattern
-        WHEN 'subject' THEN data->>'subject' ~* pattern
-        WHEN 'to' THEN EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(data->'to')='array' THEN data->'to' ELSE '[]' END) r WHERE r ~* pattern)
+        WHEN 'from' THEN m.data->>'from' ~* pattern
+        WHEN 'subject' THEN m.data->>'subject' ~* pattern
+        WHEN 'to' THEN EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.data->'to')='array' THEN m.data->'to' ELSE '[]' END) r WHERE r ~* pattern)
         WHEN 'in' THEN folder ~* pattern
-        WHEN 'unread' THEN (data->>'unread')::bool
-        WHEN 'read' THEN NOT (data->>'unread')::bool
-        WHEN 'flagged' THEN coalesce(data->>'flagColor','')<>''
-        WHEN 'attachment' THEN jsonb_typeof(data->'attachments')='array' AND data->'attachments'<>'[]'::jsonb
+        WHEN 'unread' THEN (m.data->>'unread')::bool
+        WHEN 'read' THEN NOT (m.data->>'unread')::bool
+        WHEN 'flagged' THEN coalesce(m.data->>'flagColor','')<>''
+        WHEN 'attachment' THEN jsonb_typeof(m.data->'attachments')='array' AND m.data->'attachments'<>'[]'::jsonb
         WHEN 'after' THEN date>=pattern::date::timestamp AT TIME ZONE 'UTC'
         WHEN 'before' THEN date<pattern::date::timestamp AT TIME ZONE 'UTC'
-        ELSE data->>'subject' ~* pattern OR data->>'from' ~* pattern OR data->>'snippet' ~* pattern OR EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(data->'to')='array' THEN data->'to' ELSE '[]' END) r WHERE r ~* pattern)
+        ELSE m.data->>'subject' ~* pattern OR m.data->>'from' ~* pattern OR m.data->>'snippet' ~* pattern OR EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.data->'to')='array' THEN m.data->'to' ELSE '[]' END) r WHERE r ~* pattern)
     END) IS NOT TRUE)"#;
         let params = [
             Param::Text(owner),
@@ -4629,23 +4686,23 @@ AND NOT EXISTS (SELECT FROM unnest($5::text[],$6::text[]) f(kind,pattern)
         take: i64,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data,body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND ($3::text IS NULL OR folder=$3)
-AND ($4::text[] IS NULL OR data->>'from' ~* ANY($4))
+        static SQL: &str = r#"SELECT m.data AS "data!",body_cached FROM mail_messages CROSS JOIN LATERAL (SELECT mail_messages.data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS data OFFSET 0) m WHERE owner=$1 AND account=$2 AND ($3::text IS NULL OR folder=$3)
+AND ($4::text[] IS NULL OR m.data->>'from' ~* ANY($4))
 AND NOT EXISTS (SELECT FROM unnest($5::text[],$6::text[]) f(kind,pattern)
     WHERE (CASE kind
-        WHEN 'from' THEN data->>'from' ~* pattern
-        WHEN 'subject' THEN data->>'subject' ~* pattern
-        WHEN 'to' THEN EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(data->'to')='array' THEN data->'to' ELSE '[]' END) r WHERE r ~* pattern)
+        WHEN 'from' THEN m.data->>'from' ~* pattern
+        WHEN 'subject' THEN m.data->>'subject' ~* pattern
+        WHEN 'to' THEN EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.data->'to')='array' THEN m.data->'to' ELSE '[]' END) r WHERE r ~* pattern)
         WHEN 'in' THEN folder ~* pattern
-        WHEN 'unread' THEN (data->>'unread')::bool
-        WHEN 'read' THEN NOT (data->>'unread')::bool
-        WHEN 'flagged' THEN coalesce(data->>'flagColor','')<>''
-        WHEN 'attachment' THEN jsonb_typeof(data->'attachments')='array' AND data->'attachments'<>'[]'::jsonb
+        WHEN 'unread' THEN (m.data->>'unread')::bool
+        WHEN 'read' THEN NOT (m.data->>'unread')::bool
+        WHEN 'flagged' THEN coalesce(m.data->>'flagColor','')<>''
+        WHEN 'attachment' THEN jsonb_typeof(m.data->'attachments')='array' AND m.data->'attachments'<>'[]'::jsonb
         WHEN 'after' THEN date>=pattern::date::timestamp AT TIME ZONE 'UTC'
         WHEN 'before' THEN date<pattern::date::timestamp AT TIME ZONE 'UTC'
-        ELSE data->>'subject' ~* pattern OR data->>'from' ~* pattern OR data->>'snippet' ~* pattern OR EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(data->'to')='array' THEN data->'to' ELSE '[]' END) r WHERE r ~* pattern)
+        ELSE m.data->>'subject' ~* pattern OR m.data->>'from' ~* pattern OR m.data->>'snippet' ~* pattern OR EXISTS (SELECT FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.data->'to')='array' THEN m.data->'to' ELSE '[]' END) r WHERE r ~* pattern)
     END) IS NOT TRUE)
-ORDER BY date DESC,key OFFSET greatest($7::bigint,0) LIMIT least(greatest($8::bigint,1),2000)";
+ORDER BY date DESC,key OFFSET greatest($7::bigint,0) LIMIT least(greatest($8::bigint,1),2000)"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),

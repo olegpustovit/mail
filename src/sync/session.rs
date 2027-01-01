@@ -106,7 +106,7 @@ impl Service {
             .and_then(|v| v.try_into().ok())
             .ok_or(Error::Invalid("invalid mail encryption key"))?;
         let s = Self::init(auth, key);
-        for worker in 0..5 {
+        for worker in 0..6 {
             let service = s.clone();
             s.spawn(async move { Box::pin(service.worker(worker)).await });
         }
@@ -119,6 +119,7 @@ impl Service {
             owners: Default::default(),
             push: Default::default(),
             jobs: Default::default(),
+            due: Default::default(),
             stopped: Cell::new(false),
             stopping: Default::default(),
             tasks: Cell::new(0),
@@ -372,41 +373,34 @@ impl Service {
         if kind == 0 {
             return Box::pin(self.run_prefetch()).await;
         }
-        let interval = match kind {
-            1 => SECOND / 4,
-            4 => 60 * SECOND,
-            _ => SECOND,
-        };
-        let mut next = Instant::now() + interval;
         loop {
-            let delay = next.saturating_duration_since(Instant::now());
-            if kind == 4 {
-                rt::sleep(delay).await
-            } else {
-                let epoch = self.0.jobs.0.read(|n| *n);
-                let _ =
-                    rt::timeout(delay, self.0.jobs.0.wait(|n| (*n != epoch).then_some(()))).await;
-            }
-            next = Instant::now() + interval;
             match kind {
-                1 => {
-                    let work = async {
-                        Box::pin(self.run_rule_application()).await?;
-                        Box::pin(self.run_rule_job()).await
-                    };
-                    report("mail rule worker", work.await)
-                }
-                2 => {
-                    if self.0.push.borrow().is_some() {
-                        report("mail push worker", Box::pin(self.run_push()).await)
+                1..=3 => {
+                    let n = usize::from(kind) - 1;
+                    self.0.due.wait(|d| d[n].then_some(())).await;
+                    match kind {
+                        1 => {
+                            let work = async {
+                                Box::pin(self.run_rule_application()).await?;
+                                Box::pin(self.run_rule_job()).await
+                            };
+                            report("mail rule worker", work.await)
+                        }
+                        2 => {
+                            if self.0.push.borrow().is_some() {
+                                report("mail push worker", Box::pin(self.run_push()).await)
+                            }
+                        }
+                        _ => {
+                            report("mail folder recovery", Box::pin(self.run_rename()).await);
+                            report("mail outbox worker", Box::pin(self.deliver_next()).await);
+                            report("mail relocation worker", Box::pin(self.run_move()).await)
+                        }
                     }
+                    self.0.due.change(|d| d[n] = false);
                 }
-                3 => {
-                    report("mail folder recovery", Box::pin(self.run_rename()).await);
-                    report("mail outbox worker", Box::pin(self.deliver_next()).await);
-                    report("mail relocation worker", Box::pin(self.run_move()).await)
-                }
-                _ => {
+                4 => {
+                    rt::sleep(60 * SECOND).await;
                     let sweep = async { Ok(store::sweep(&mut *pg::get().await?).await?) };
                     report("expire mail records", sweep.await);
                     report(
@@ -415,8 +409,30 @@ impl Service {
                     );
                     Box::pin(self.keep_sessions()).await;
                 }
+                _ => self.find_due().await,
             }
         }
+    }
+    /// One query a second finds work for the three job workers, and four a second while there is some.
+    async fn find_due(&self) {
+        // Observe the signal before the query, so that a job added meanwhile is not missed.
+        let epoch = self.0.jobs.0.read(|n| *n);
+        let mut due = [false; 3];
+        let found = async {
+            sql::due(&mut *pg::get().await?, |r| due = [r.rules, r.push, r.mail]).await?;
+            Ok(())
+        };
+        report("find due mail jobs", found.await);
+        let busy = due.contains(&true);
+        if busy {
+            self.0.due.change(|d| {
+                for (d, new) in d.iter_mut().zip(due) {
+                    *d |= new
+                }
+            })
+        }
+        let pause = if busy { SECOND / 4 } else { SECOND };
+        let _ = rt::timeout(pause, self.0.jobs.0.wait(|n| (*n != epoch).then_some(()))).await;
     }
 }
 

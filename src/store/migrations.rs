@@ -97,8 +97,8 @@ mod tests {
             let mut db = schema.connect().await?;
             assert_eq!(
                 db.query("SELECT 1 FROM _lean_migrations", &[], |_| {})
-                    .await?,
-                1
+                    .await? as usize,
+                MIGRATIONS.len()
             );
             assert_eq!(
                 db.query("SELECT 1 FROM mail_messages", &[], |_| {}).await?,
@@ -152,8 +152,8 @@ mod tests {
             );
             assert_eq!(
                 db.query("SELECT 1 FROM _lean_migrations", &[], |_| {})
-                    .await?,
-                1
+                    .await? as usize,
+                MIGRATIONS.len()
             );
             Ok(())
         });

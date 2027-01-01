@@ -34,5 +34,5 @@ jobs:
       - run: make ui-test
       - run: rustup update stable && rustup default stable
       - name: Install the mote CLI at the revision Cargo.toml pins
-        run: cargo install --locked --git https://github.com/olegpustovit/mote --rev "$(grep -m1 -o 'rev = "[0-9a-f]*' Cargo.toml | cut -d'"' -f2)" mote-cli
+        run: cargo install --locked --git https://github.com/olegpustovit/mote --tag "$(grep -m1 -o 'tag = "[^"]*' Cargo.toml | cut -d'"' -f2)" mote-cli
       - run: make test parity

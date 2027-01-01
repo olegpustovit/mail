@@ -13,7 +13,7 @@ mod threading;
 mod writer;
 
 pub use crate::db::{Timestamp, store as sql};
-pub use doc::{Doc, identity, message_key, outbox_key};
+pub use doc::{Doc, identity, message_key, outbox_key, write_public};
 pub use jobs::{Delivery, Device, Send, check_rename, finish_send, push_window};
 pub use journal::{Change, activity, bootstrap, cache_body, cursor, recover};
 pub use migrations::migrate;

@@ -208,7 +208,7 @@ impl Service {
         let mut mirror = Mirror {
             s: self,
             m,
-            folders: HashMap::new(),
+            folders: Default::default(),
             order: vec![],
             quota: None,
             backfill: 0,
@@ -312,10 +312,28 @@ impl Mailbox {
             .await
     }
 }
+/// Folder documents as JSON text. They last as long as the connection, and parsed ones take five times the memory.
+#[derive(Default)]
+struct Folders(HashMap<String, Box<str>>);
+impl Folders {
+    fn get(&self, name: &str) -> Result<Option<Doc>> {
+        Ok(self.0.get(name).map(|s| Doc::parse(s)).transpose()?)
+    }
+    fn insert(&mut self, name: String, d: &Doc) {
+        self.0.insert(name, d.json().into());
+    }
+    fn docs(&self) -> Result<Vec<Doc>> {
+        Ok(self
+            .0
+            .values()
+            .map(|s| Doc::parse(s))
+            .collect::<store::Result<_>>()?)
+    }
+}
 struct Mirror<'a> {
     s: &'a Service,
     m: &'a Monitor,
-    folders: HashMap<String, Doc>,
+    folders: Folders,
     order: Vec<String>,
     quota: Option<imap::StorageQuota>,
     backfill: usize,
@@ -345,6 +363,7 @@ impl Mirror<'_> {
             let mut w = store::write(&self.m.owner).await;
             w.commit(&mut *pg::get().await?, &self.m.account, actor, tx, changes)
                 .await?;
+            self.s.wake_jobs(); // a rule may apply
         }
         Ok(())
     }
@@ -367,16 +386,15 @@ impl Mirror<'_> {
         d.set("phase", phase);
         d.set("mode", mode);
         set(&mut d, "ready", m.ready.get())?;
+        let folders = self.folders.docs()?;
         for k in ["imported", "total"] {
             set(
                 &mut d,
                 k,
-                self.folders
-                    .values()
-                    .map(|f| number::<i64>(f, k))
-                    .sum::<i64>(),
+                folders.iter().map(|f| number::<i64>(f, k)).sum::<i64>(),
             )?
         }
+        drop(folders);
         if !problem.is_empty() {
             d.set("error", problem)
         }
@@ -411,11 +429,12 @@ impl Mirror<'_> {
         if listing.len() > 65536 {
             return Err(Error::Busy);
         }
-        let mut next = HashMap::new();
+        let mut next = Folders::default();
         self.order.clear();
         for info in listing {
             let name = info.name.clone();
-            let mut d = self.folders.remove(&name).unwrap_or_default();
+            let mut d = self.folders.get(&name)?.unwrap_or_default();
+            self.folders.0.remove(&name);
             d.set("_owner", &self.m.owner);
             d.set("_account", &self.m.account);
             d.set(
@@ -424,16 +443,14 @@ impl Mirror<'_> {
             );
             folder_fields(&mut d, &info);
             self.order.push(name.clone());
-            next.insert(name, d);
+            next.insert(name, &d);
         }
-        for old in self.folders.values_mut() {
+        for mut old in self.folders.docs()? {
             if initial {
                 for k in ["uidValidity", "total", "unread"] {
-                    set(old, k, 0)?
+                    set(&mut old, k, 0)?
                 }
             }
-        }
-        for old in self.folders.values() {
             let key = old.text("key");
             self.commit(
                 actor,
@@ -441,7 +458,7 @@ impl Mirror<'_> {
                 &mut [
                     Change {
                         op: "reset",
-                        ..Change::put("folder", &key, old.clone())
+                        ..Change::put("folder", &key, old)
                     },
                     Change {
                         entity: "folder",
@@ -511,13 +528,10 @@ impl Mirror<'_> {
     }
     async fn connected(&mut self, wire: &mut Client<impl mote::client::Wire>) -> Result<()> {
         let m = self.m;
-        self.folders = self
-            .s
-            .folders(&m.owner, &m.account)
-            .await?
-            .into_iter()
-            .map(|d| (d.text("name"), d))
-            .collect();
+        self.folders = Folders::default();
+        for d in self.s.folders(&m.owner, &m.account).await? {
+            self.folders.insert(d.text("name"), &d)
+        }
         self.discover(wire, "imap", "", true).await?;
         let mut mode = String::from(if wire.can_idle() { "IDLE" } else { "POLL" });
         if wire.cond_store() {
@@ -525,7 +539,7 @@ impl Mirror<'_> {
         }
         Box::pin(self.status("importing", &mode, "")).await?;
         for (i, name) in self.order.clone().into_iter().enumerate() {
-            if !self.folders.contains_key(&name) {
+            if !self.folders.0.contains_key(&name) {
                 continue;
             }
             Box::pin(self.reconcile(wire, &name, &m.actor(&name), "", Work::Full)).await?;
@@ -545,7 +559,7 @@ impl Mirror<'_> {
         }
         let mut poll = Instant::now() + 30 * SECOND;
         loop {
-            let complete = self.folders.values().all(|d| yes(d, "complete"));
+            let complete = self.folders.docs()?.iter().all(|d| yes(d, "complete"));
             Box::pin(self.status(if complete { "live" } else { "importing" }, &mode, "")).await?;
             let wait = poll.saturating_duration_since(Instant::now());
             let wake = m.changed.until(|| m.action());
@@ -581,7 +595,7 @@ impl Mirror<'_> {
                     self.backfill %= self.order.len();
                     let name = self.order[self.backfill].clone();
                     self.backfill += 1;
-                    if !yes(&self.folders[&name], "complete") {
+                    if !yes(&self.folders.get(&name)?.unwrap_or_default(), "complete") {
                         Box::pin(self.reconcile(wire, &name, &m.actor(&name), "", Work::Backfill))
                             .await?;
                         break;
@@ -605,8 +619,8 @@ impl Mirror<'_> {
                 .await;
         }
         for info in current {
-            let old = &self.folders[&info.name];
-            if unchanged(old, &info)
+            let old = self.folders.get(&info.name)?.unwrap_or_default();
+            if unchanged(&old, &info)
                 && old.text("role") == info.role
                 && old.strings("attributes")? == info.attributes
             {
@@ -649,7 +663,7 @@ impl Mirror<'_> {
             crate::db::sync::baseline(&mut *pg::get().await?, owner, |r| base = r.value).await?;
             self.base = Some(base);
         }
-        let old = self.folders.get(name).cloned().unwrap_or_default();
+        let old = self.folders.get(name)?.unwrap_or_default();
         let validity = number::<u32>(&old, "uidValidity");
         let previous = number::<u32>(&old, "uidNext");
         let mod_seq = number::<u64>(&old, "highestModSeq");
@@ -974,7 +988,7 @@ impl Mirror<'_> {
             }
         }
         self.commit(actor, tx, &mut changes).await?;
-        self.folders.insert(name.into(), folder);
+        self.folders.insert(name.into(), &folder);
         let [fetched, flags, deleted] = counts;
         mote::log::event(
             "info",
@@ -1061,7 +1075,7 @@ mod tests {
         Mirror {
             s,
             m,
-            folders: HashMap::new(),
+            folders: Default::default(),
             order: vec![],
             quota: None,
             backfill: 0,
@@ -1105,7 +1119,11 @@ mod tests {
             m.ready.set(true);
             mirror.status("live", "POLL", "").await.unwrap();
             let boot = s.bootstrap("o", "a").await.unwrap();
-            assert_eq!(boot.messages.len(), 1);
+            let page = s
+                .history("o", "a", (None, ""), 250, ("", ""))
+                .await
+                .unwrap();
+            assert_eq!(page.rows, 1);
             assert!(yes(&boot.folders[0], "complete"));
             assert_eq!(boot.status.text("phase"), "live");
             assert_eq!(s.sync_health().await.unwrap().phase, "live");
@@ -1118,7 +1136,7 @@ mod tests {
                     .iter()
                     .all(|(_, v)| !v.contains("arrival") && !v.contains("_owner"))
             );
-            let key = boot.messages[0].text("key");
+            let key = page.last().unwrap().text("key");
             store::cache_body(
                 &mut *pg::get().await?,
                 &key,
@@ -1251,7 +1269,11 @@ mod tests {
                 .reconcile(&mut vanished, "INBOX", "imap", "", Work::Event(&event))
                 .await
                 .unwrap();
-            assert_eq!(s.history("o", "a", None, "").await.unwrap().len(), 1);
+            let page = s
+                .history("o", "a", (None, ""), 250, ("", ""))
+                .await
+                .unwrap();
+            assert_eq!(page.rows, 1);
             let mut reset = wire(&[
                 EMPTY,
                 "* 0 EXISTS\r\n* OK [UIDVALIDITY 8] new\r\n",
@@ -1269,7 +1291,11 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(s.history("o", "a", None, "").await.unwrap().is_empty());
+            let page = s
+                .history("o", "a", (None, ""), 250, ("", ""))
+                .await
+                .unwrap();
+            assert_eq!(page.rows, 0);
             m.progress.set(Instant::now() - 181 * SECOND);
             m.watch_progress(Duration::from_millis(1)).await;
             mirror.stalled().await.unwrap();
