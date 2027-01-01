@@ -723,6 +723,18 @@ impl Mirror<'_> {
             match event.kind {
                 EventKind::Vanished => {
                     deleted.extend(known.iter().copied().filter(|uid| event.has_uid(*uid)));
+                    mote::log::event(
+                        "info",
+                        "mail sync VANISHED",
+                        &[
+                            ("folder", mote::log::F::S(&event.folder)),
+                            ("known_uids", mote::log::F::N(deleted.len() as i64)),
+                            (
+                                "earlier",
+                                mote::log::F::S(if event.earlier { "true" } else { "false" }),
+                            ),
+                        ],
+                    );
                     if deleted.is_empty() {
                         return Ok(());
                     }

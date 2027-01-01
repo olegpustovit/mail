@@ -18,7 +18,7 @@ pub use email::{Attachment, Email};
 pub use events::{EventKind, SyncEvent};
 pub use folders::{FolderInfo, StorageQuota};
 pub use mutation::{DraftOptions, Location, flag_color};
-pub use search::{EmailFilters, Query, SearchPage, compare_email_date};
+pub use search::{EmailFilters, Query, compare_email_date};
 
 const MAX_MESSAGE: usize = mime::MAX_MESSAGE_SIZE;
 const MAX_UIDS: usize = 2_000_000;
@@ -107,12 +107,6 @@ impl Provider {
         match self {
             Self::ICloud => "imap.mail.me.com",
             Self::Gmail => "imap.gmail.com",
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::ICloud => "icloud",
-            Self::Gmail => "gmail",
         }
     }
 }
@@ -271,9 +265,6 @@ impl<W: Wire> Client<W> {
         }
         Ok(c)
     }
-    pub fn username(&self) -> &str {
-        &self.username
-    }
     pub fn provider(&self) -> Provider {
         self.provider
     }
@@ -295,9 +286,6 @@ impl<W: Wire> Client<W> {
     }
     pub fn closed(&self) -> bool {
         self.wire.is_none()
-    }
-    pub fn abort(&mut self) {
-        self.wire = None;
     }
     pub async fn close(&mut self) -> Result<()> {
         if self.closed() {

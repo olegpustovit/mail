@@ -192,7 +192,6 @@ fn login_capability_provider_and_auth_failure() {
     test(async {
         for (name, host) in [("icloud", "imap.mail.me.com"), ("gmail", "imap.gmail.com")] {
             let provider = Provider::try_from(name)?;
-            assert_eq!(provider.as_str(), name);
             assert_eq!(provider.host(), host);
         }
         assert!(Provider::try_from("somehost").is_err());
@@ -202,7 +201,7 @@ fn login_capability_provider_and_auth_failure() {
         let mut c = Client::login(p, Provider::Gmail, "me", "pa\"s\\s", Mode::Command).await?;
         assert!(c.supports("move"));
         assert_eq!(c.provider(), Provider::Gmail);
-        assert_eq!(c.username(), "me");
+        assert_eq!(c.username, "me");
         assert_eq!(
             wire(&c),
             "A1 LOGIN \"me\" \"pa\\\"s\\\\s\"\r\nA2 CAPABILITY\r\nA3 SELECT \"INBOX\"\r\n"
@@ -553,7 +552,7 @@ fn search_operator_validation_and_paging() {
         assert_eq!(first.messages[0].id, "2");
         f.before_uid = first.next_uid;
         f.expected_validity = first.uid_validity;
-        let second: SearchPage = c.search_page("INBOX", "needle", &f).await?;
+        let second = c.search_page("INBOX", "needle", &f).await?;
         assert_eq!(second.next_uid, 0);
         assert_eq!(second.messages[0].id, "1");
         f.expected_validity += 1;
@@ -1082,7 +1081,7 @@ fn orderly_close_notifies_wire_once_but_abort_does_not() {
         }
         let mut c = command("", "").await?;
         let shutdown = c.wire.as_ref().unwrap().io.shutdown.clone();
-        c.abort();
+        c.wire = None;
         c.close().await?;
         assert_eq!(shutdown.get(), 0);
         Ok(())
