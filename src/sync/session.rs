@@ -390,29 +390,39 @@ impl Service {
             next = Instant::now() + interval;
             match kind {
                 1 => {
-                    if Box::pin(self.run_rule_application()).await.is_ok() {
-                        let _ = Box::pin(self.run_rule_job()).await;
-                    }
+                    let work = async {
+                        Box::pin(self.run_rule_application()).await?;
+                        Box::pin(self.run_rule_job()).await
+                    };
+                    report("mail rule worker", work.await)
                 }
                 2 => {
                     if self.0.push.borrow().is_some() {
-                        let _ = Box::pin(self.run_push()).await;
+                        report("mail push worker", Box::pin(self.run_push()).await)
                     }
                 }
                 3 => {
-                    let _ = Box::pin(self.run_rename()).await;
-                    let _ = Box::pin(self.deliver_next()).await;
-                    let _ = Box::pin(self.run_move()).await;
+                    report("mail folder recovery", Box::pin(self.run_rename()).await);
+                    report("mail outbox worker", Box::pin(self.deliver_next()).await);
+                    report("mail relocation worker", Box::pin(self.run_move()).await)
                 }
                 _ => {
-                    if let Ok(mut db) = pg::get().await {
-                        let _ = store::sweep(&mut db).await;
-                    }
-                    let _ = Box::pin(self.clean_outbox()).await;
+                    let sweep = async { Ok(store::sweep(&mut *pg::get().await?).await?) };
+                    report("expire mail records", sweep.await);
+                    report(
+                        "clean recovered outbox payloads",
+                        Box::pin(self.clean_outbox()).await,
+                    );
                     Box::pin(self.keep_sessions()).await;
                 }
             }
         }
+    }
+}
+
+fn report<T>(msg: &str, result: Result<T>) {
+    if let Err(e) = result {
+        failed("error", msg, "", &e)
     }
 }
 

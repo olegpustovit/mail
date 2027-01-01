@@ -78,8 +78,12 @@ fn bad(reason: &str) -> Failure {
     error(400, reason)
 }
 impl From<sync::Error> for Failure {
-    fn from(_: sync::Error) -> Self {
-        mote::log::event("error", "web mail operation", &[]);
+    fn from(e: sync::Error) -> Self {
+        mote::log::event(
+            "error",
+            "web mail operation",
+            &[("error", mote::log::F::S(&e.to_string()))],
+        );
         error(502, "mail_operation_failed_try_refreshing")
     }
 }
@@ -310,11 +314,14 @@ struct Mail<'a> {
 }
 impl Mail<'_> {
     async fn open(&self) -> Result<sync::Mailbox> {
-        let m = self
-            .s
-            .mailbox(self.scope, self.actor)
-            .await
-            .map_err(|_| error(502, "mailbox_unavailable_check_connection"))?;
+        let m = self.s.mailbox(self.scope, self.actor).await.map_err(|e| {
+            mote::log::event(
+                "warn",
+                "open web mailbox",
+                &[("error", mote::log::F::S(&e.to_string()))],
+            );
+            error(502, "mailbox_unavailable_check_connection")
+        })?;
         if m.address() != self.account
             || self.s.account(self.scope).await.as_deref().ok() != Some(self.account)
         {

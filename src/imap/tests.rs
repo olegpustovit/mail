@@ -227,7 +227,7 @@ fn login_capability_provider_and_auth_failure() {
 #[test]
 fn gmail_localized_special_use_status_fallback() {
     test(async {
-        let list = "* LIST (\\HasNoChildren) \"/\" INBOX\r\n* LIST () \"/\" Drafts\r\n* LIST (\\Noselect \\Drafts) \"/\" \"[Gmail]\"\r\n* LIST (\\Drafts) \"/\" \"[Gmail]/Entwuerfe\"\r\n* LIST (\\Sent) \"/\" \"[Gmail]/Gesendet\"\r\n* LIST (\\Trash) \"/\" \"[Gmail]/Papierkorb\"\r\n";
+        let list = "* LIST (\\HasNoChildren) \"/\" INBOX\r\n* LIST () \"/\" Drafts\r\n* LIST (\\Noselect \\Drafts) \"/\" \"[Gmail]\"\r\n* LIST (\\HasChildren \\NonExistent) \"/\" \"[Google]\"\r\n* LIST (\\Drafts) \"/\" \"[Gmail]/Entwuerfe\"\r\n* LIST (\\Sent) \"/\" \"[Gmail]/Gesendet\"\r\n* LIST (\\Trash) \"/\" \"[Gmail]/Papierkorb\"\r\n";
         let mut raw = format!(
             "* PREAUTH [CAPABILITY IMAP4rev1 IDLE X-GM-EXT-1] ready\r\n{list}A1 OK list\r\n"
         );

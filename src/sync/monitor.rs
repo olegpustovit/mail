@@ -232,6 +232,7 @@ impl Service {
                     .await
                     {
                         mote::task::Either::A(()) => {
+                            failed("error", "mail sync stalled", &m.owner, &"no progress");
                             let _ = rt::timeout(5 * SECOND, Box::pin(mirror.stalled())).await;
                             Err(Error::Stopped)
                         }
@@ -242,6 +243,9 @@ impl Service {
                 }
                 Err(e) => Err(e.into()),
             };
+            if let Err(e) = &result {
+                failed("warn", "mail sync reconnecting", &m.owner, e);
+            }
             let (phase, msg) = if matches!(
                 result,
                 Err(Error::Imap(imap::Error::SyncAuthentication(_)))
@@ -535,8 +539,9 @@ impl Mirror<'_> {
                 Box::pin(self.service_request(wire)).await?
             }
         }
-        if let Ok(q) = wire.quota().await {
-            self.quota = q
+        match wire.quota().await {
+            Ok(q) => self.quota = q,
+            Err(e) => failed("warn", "read mail storage quota", &m.owner, &e),
         }
         let mut poll = Instant::now() + 30 * SECOND;
         loop {
@@ -636,6 +641,7 @@ impl Mirror<'_> {
         tx: &str,
         work: Work<'_>,
     ) -> Result<()> {
+        let started = Instant::now();
         let (owner, account) = (&self.m.owner, &self.m.account);
         let info = wire.status(name).await?;
         if self.base.is_none() {
@@ -814,6 +820,7 @@ impl Mirror<'_> {
             }
         }
         let (updates, bad) = wire.fetch_resilient(name, &flags, since, true).await?;
+        let counts = [added.len(), updates.len(), deleted.len()].map(|n| mote::log::F::N(n as i64));
         if (!fetch.is_empty() || !flags.is_empty())
             && wire.status(name).await?.uid_validity != info.uid_validity
         {
@@ -968,6 +975,21 @@ impl Mirror<'_> {
         }
         self.commit(actor, tx, &mut changes).await?;
         self.folders.insert(name.into(), folder);
+        let [fetched, flags, deleted] = counts;
+        mote::log::event(
+            "info",
+            "mail sync reconcile",
+            &[
+                ("folder", mote::log::F::S(name)),
+                (
+                    "duration_ms",
+                    mote::log::F::N(started.elapsed().as_millis() as i64),
+                ),
+                ("fetched", fetched),
+                ("flags", flags),
+                ("deleted", deleted),
+            ],
+        );
         if arrivals && name.eq_ignore_ascii_case("INBOX") {
             self.s.queue_prefetch(owner, account)
         }

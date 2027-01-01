@@ -16,7 +16,7 @@ impl Service {
             let Some((owner, account)) = self.0.prefetch.borrow_mut().pop_front() else {
                 continue;
             };
-            let _ = rt::timeout(
+            let result = rt::timeout(
                 300 * SECOND,
                 self.owner_work(&owner, async {
                     let mut rows = vec![];
@@ -33,14 +33,19 @@ impl Service {
                     };
                     for row in rows {
                         let d = row?;
-                        if number::<i64>(&d, "size") <= 8 << 20 {
-                            let _ = mailbox.get_email("INBOX", &d.text("id")).await;
+                        if number::<i64>(&d, "size") <= 8 << 20
+                            && let Err(e) = mailbox.get_email("INBOX", &d.text("id")).await
+                        {
+                            failed("warn", "prefetch message body", &owner, &e)
                         }
                     }
                     Ok(())
                 }),
             )
             .await;
+            if let Ok(Err(e)) = result {
+                failed("warn", "prefetch recent message bodies", &owner, &e)
+            }
         }
     }
 }

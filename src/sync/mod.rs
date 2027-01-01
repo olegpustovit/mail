@@ -37,6 +37,16 @@ fn set(d: &mut Doc, k: &str, v: impl ToString) -> Result<()> {
     Ok(d.set_raw(k, &v.to_string())?)
 }
 
+/// Background work has no caller to report its errors to.
+fn failed(level: &str, msg: &str, owner: &str, e: &dyn fmt::Display) {
+    use mote::log::F::S;
+    mote::log::event(
+        level,
+        msg,
+        &[("owner", S(owner)), ("error", S(&e.to_string()))],
+    )
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 pub enum Error {

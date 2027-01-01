@@ -67,8 +67,17 @@ async fn serve(url: &str, addr: String) -> Result<(), Box<dyn std::error::Error>
     let state = sync::Service::new(auth.clone(), &key).await?;
     drop(key);
     for scope in auth.connected_owners().await? {
-        if auth::allowed(auth::mailbox_owner(&scope)) && state.start(&scope).await.is_err() {
-            log::event("warn", "resume connected mailbox", &[])
+        if auth::allowed(auth::mailbox_owner(&scope))
+            && let Err(e) = state.start(&scope).await
+        {
+            log::event(
+                "warn",
+                "resume connected mailbox",
+                &[
+                    ("owner", log::F::S(&scope)),
+                    ("error", log::F::S(&e.to_string())),
+                ],
+            )
         }
     }
     state.configure_push(&auth.base_url);

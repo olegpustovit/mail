@@ -301,7 +301,8 @@ impl<W: Wire> Client<W> {
                     r"\Trash",
                     r"\Important",
                 ]);
-                if !all && has(&attributes, r"\Noselect") {
+                // RFC 5258: \NonExistent implies \Noselect. Gmail sends only the former for "[Gmail]".
+                if !all && (has(&attributes, r"\Noselect") || has(&attributes, r"\NonExistent")) {
                     return Ok(());
                 }
                 let name = decode(name)?;
