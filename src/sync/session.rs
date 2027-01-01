@@ -1,96 +1,50 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::pin::pin;
+use mote::task::{self, Either, Semaphore};
 
-// Local notifications. Drop removes the waiter even when a timeout wins a race.
 #[derive(Default)]
-pub(super) struct Signal(RefCell<Vec<(usize, Waker)>>, Cell<u64>, Cell<usize>);
+pub(super) struct Signal(task::State<u64>);
 impl Signal {
     pub(super) fn notify(&self) {
-        self.1.set(self.1.get().wrapping_add(1));
-        for (_, w) in self.0.take() {
-            w.wake()
-        }
+        self.0.change(|n| *n = n.wrapping_add(1))
     }
     pub(super) async fn until(&self, ready: impl Fn() -> bool) {
-        struct Waiting<'a>(&'a Signal, usize);
-        impl Drop for Waiting<'_> {
-            fn drop(&mut self) {
-                self.0.0.borrow_mut().retain(|(id, _)| *id != self.1);
-            }
-        }
-        let wait = Waiting(self, self.2.get());
-        self.2.set(wait.1.wrapping_add(1));
-        poll_fn(|cx| {
-            if ready() {
-                return Poll::Ready(());
-            }
-            let mut list = self.0.borrow_mut();
-            if let Some((_, w)) = list.iter_mut().find(|(id, _)| *id == wait.1) {
-                w.clone_from(cx.waker())
-            } else {
-                list.push((wait.1, cx.waker().clone()))
-            }
-            Poll::Pending
-        })
-        .await
+        self.0.wait(|_| ready().then_some(())).await
     }
     pub(super) async fn guard<T>(
         &self,
         stopped: impl Fn() -> bool,
         work: impl Future<Output = T>,
     ) -> Result<T> {
-        let mut stop = pin!(self.until(stopped));
-        let mut work = Box::pin(work);
-        poll_fn(|cx| {
-            if stop.as_mut().poll(cx).is_ready() {
-                Poll::Ready(Err(Error::Stopped))
-            } else {
-                work.as_mut().poll(cx).map(Ok)
-            }
-        })
-        .await
+        match task::first(self.until(stopped), Box::pin(work)).await {
+            Either::A(()) => Err(Error::Stopped),
+            Either::B(v) => Ok(v),
+        }
     }
 }
-#[derive(Default)]
-pub(super) struct Gate(RefCell<VecDeque<(usize, Option<Waker>)>>, Cell<usize>);
-pub(super) struct Permit(Rc<Gate>, usize);
+// One in flight, plus Go's 16 queued requests. The admission permit drops on cancellation.
+pub(super) struct Gate {
+    turn: Arc<Semaphore>,
+    capacity: Arc<Semaphore>,
+}
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            turn: Arc::new(Semaphore::new(1)),
+            capacity: Arc::new(Semaphore::new(17)),
+        }
+    }
+}
+pub(super) type Permit = (task::Permit, task::Permit);
 impl Gate {
-    pub(super) async fn enter(self: &Rc<Self>) -> Result<Permit> {
-        if self.0.borrow().len() >= 17 {
-            return Err(Error::Busy);
-        }
-        let id = self.1.get();
-        self.1.set(id.wrapping_add(1));
-        self.0.borrow_mut().push_back((id, None));
-        let permit = Permit(self.clone(), id);
-        poll_fn(|cx| {
-            let mut q = self.0.borrow_mut();
-            if q[0].0 == id {
-                return Poll::Ready(());
-            }
-            q.iter_mut().find(|v| v.0 == id).unwrap().1 = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await;
-        Ok(permit)
-    }
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        let mut q = self.0.0.borrow_mut();
-        let i = q.iter().position(|v| v.0 == self.1).unwrap();
-        q.remove(i);
-        if i == 0
-            && let Some((_, Some(w))) = q.front()
-        {
-            w.wake_by_ref()
-        }
+    pub(super) async fn enter(&self) -> Result<Permit> {
+        let admission = self.capacity.try_acquire().ok_or(Error::Busy)?;
+        Ok((self.turn.acquire().await, admission))
     }
 }
 #[derive(Default)]
 pub(super) struct Slot {
-    gate: Rc<Gate>,
+    gate: Gate,
     cached: RefCell<Option<Box<Connection>>>,
     fingerprint: Cell<[u8; 32]>,
 }
@@ -326,8 +280,10 @@ impl Service {
         s.stop
             .guard(
                 || s.retired.get(),
-                self.auth()
-                    .watch_access(auth::mailbox_owner(scope), Box::pin(work)),
+                Box::pin(
+                    self.auth()
+                        .watch_access(auth::mailbox_owner(scope), Box::pin(work)),
+                ),
             )
             .await?
             .map_err(|_| Error::AccessPaused)?
@@ -387,13 +343,13 @@ impl Service {
         owners.sort_by_key(|(scope, _)| !self.is_active(scope));
         for (scope, s) in owners {
             for slot in &s.slots {
-                if slot.cached.borrow().is_none() || !slot.gate.0.borrow().is_empty() {
+                if slot.cached.borrow().is_none() || slot.gate.turn.free() == 0 {
                     continue;
                 }
                 let _ = rt::timeout(
                     20 * SECOND,
                     self.owner_work(&scope, async {
-                        if !slot.gate.0.borrow().is_empty() {
+                        if slot.gate.turn.free() == 0 {
                             return Ok(());
                         }
                         let _permit = slot.gate.enter().await?;
@@ -427,9 +383,9 @@ impl Service {
             if kind == 4 {
                 rt::sleep(delay).await
             } else {
-                let epoch = self.0.jobs.1.get();
+                let epoch = self.0.jobs.0.read(|n| *n);
                 let _ =
-                    rt::timeout(delay, self.0.jobs.until(|| self.0.jobs.1.get() != epoch)).await;
+                    rt::timeout(delay, self.0.jobs.0.wait(|n| (*n != epoch).then_some(()))).await;
             }
             next = Instant::now() + interval;
             match kind {
@@ -486,10 +442,10 @@ mod tests {
                 .await
                 .is_err()
             );
-            assert_eq!(bulk.0.borrow().len(), 1);
+            assert_eq!(bulk.capacity.free(), 16);
             drop(web);
             drop(_held);
-            assert!(bulk.0.borrow().is_empty());
+            assert_eq!(bulk.capacity.free(), 17);
             rt::stop();
         })
         .unwrap();
@@ -518,7 +474,7 @@ mod tests {
                 })
                 .await;
             assert!(matches!(cancelled, Err(Error::Stopped)));
-            assert!(state.stop.0.borrow().is_empty());
+
             for _ in 0..50 {
                 s.queue_prefetch(scope, "a")
             }

@@ -6,11 +6,9 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     fmt,
-    future::poll_fn,
     ops::{Deref, DerefMut},
     rc::Rc,
     sync::Arc,
-    task::{Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use store::{Change, Doc, Timestamp, sql};

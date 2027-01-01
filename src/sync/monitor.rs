@@ -11,7 +11,7 @@ pub(super) struct Monitor {
     done: Cell<bool>,
     ready: Cell<bool>,
     changed: Signal,
-    gate: Rc<Gate>,
+    gate: Gate,
     pending: RefCell<Option<Rc<Request>>>,
     progress: Cell<Instant>,
 }
@@ -59,6 +59,14 @@ impl Monitor {
     }
     pub(super) async fn finished(&self) {
         self.changed.until(|| self.done.get()).await
+    }
+    async fn watch_progress(&self, interval: Duration) {
+        loop {
+            rt::sleep(interval).await;
+            if self.progress.get().elapsed() > 180 * SECOND {
+                return;
+            }
+        }
     }
     fn action(&self) -> bool {
         self.pending
@@ -144,9 +152,16 @@ impl Service {
             prev.stop()
         }
         let s = self.clone();
-        let mm = m.clone();
+        struct Finish(Rc<Monitor>);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0.done.set(true);
+                self.0.stop();
+            }
+        }
+        let monitor = Finish(m.clone());
         self.spawn(async move {
-            let m = &mm;
+            let m = &monitor.0;
             let _ = m
                 .changed
                 .guard(|| m.stopped.get(), async {
@@ -161,9 +176,6 @@ impl Service {
                         .await
                 })
                 .await;
-            m.stop();
-            m.done.set(true);
-            m.changed.notify();
         });
         Ok(m)
     }
@@ -213,40 +225,20 @@ impl Service {
             {
                 Ok(mut wire) => {
                     m.progress.set(Instant::now());
-                    let result = {
-                        let mut connected = Box::pin(mirror.connected(&mut wire));
-                        let mut watchdog = std::pin::pin!(async {
-                            loop {
-                                rt::sleep(15 * SECOND).await;
-                                if m.progress.get().elapsed() > 180 * SECOND {
-                                    break;
-                                }
-                            }
-                        });
-                        poll_fn(|cx| {
-                            if watchdog.as_mut().poll(cx).is_ready() {
-                                Poll::Ready(None)
-                            } else {
-                                connected.as_mut().poll(cx).map(Some)
-                            }
-                        })
-                        .await
+                    let result = match mote::task::first(
+                        m.watch_progress(15 * SECOND),
+                        Box::pin(mirror.connected(&mut wire)),
+                    )
+                    .await
+                    {
+                        mote::task::Either::A(()) => {
+                            let _ = rt::timeout(5 * SECOND, Box::pin(mirror.stalled())).await;
+                            Err(Error::Stopped)
+                        }
+                        mote::task::Either::B(result) => result,
                     };
                     let _ = Box::pin(wire.close()).await;
-                    if let Some(result) = result {
-                        result
-                    } else {
-                        let _ = rt::timeout(
-                            5 * SECOND,
-                            Box::pin(mirror.status(
-                                "stalled",
-                                "",
-                                "Synchronization made no progress for three minutes.",
-                            )),
-                        )
-                        .await;
-                        Err(Error::Stopped)
-                    }
+                    result
                 }
                 Err(e) => Err(e.into()),
             };
@@ -351,6 +343,17 @@ impl Mirror<'_> {
                 .await?;
         }
         Ok(())
+    }
+    async fn stalled(&self) -> Result<()> {
+        let mut d = self.s.status(&self.m.owner, &self.m.account).await?;
+        d.set("phase", "stalled");
+        d.set(
+            "error",
+            "Synchronization made no progress for three minutes.",
+        );
+        d.set("at", &stamp());
+        self.commit("system", "", &mut [Change::put("status", &self.m.owner, d)])
+            .await
     }
     async fn status(&self, phase: &str, mode: &str, problem: &str) -> Result<()> {
         let m = self.m;
@@ -1142,6 +1145,41 @@ mod tests {
             assert_eq!(before.text("actor"), "");
             assert_eq!(before.raw("syncId"), Some("0"));
             assert!(!mailbox.get_email("INBOX", "1").await.unwrap().unread);
+            // The same monitor keeps the initial attribution; a restart loads the committed row.
+            let mut expected = (0_i64, String::new());
+            for restart in [false, true] {
+                if restart {
+                    mirror.base = None;
+                    let row = metadata("o", "a", std::slice::from_ref(&key))
+                        .await
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    expected = (number(&row, "syncId"), row.text("actor"));
+                    assert!(expected.0 > 0);
+                    assert_eq!(expected.1, "web");
+                }
+                let cursor = s.cursor("o", "a").await.unwrap();
+                let flags = if restart {
+                    "* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n"
+                } else {
+                    FLAGS
+                };
+                let mut c = wire(&[status2, SELECT, flags, status2]).await;
+                mirror
+                    .reconcile(&mut c, "INBOX", "web", "", Work::Full)
+                    .await
+                    .unwrap();
+                let updates = s.changes("o", "a", cursor).await.unwrap();
+                let before = updates
+                    .iter()
+                    .find_map(|(_, data)| {
+                        let row = Doc::parse(data).unwrap();
+                        Doc::parse(row.raw("before")?).ok()
+                    })
+                    .unwrap();
+                assert_eq!((number(&before, "syncId"), before.text("actor")), expected);
+            }
             let mut vanished = wire(&[
                 "* 2 EXISTS\r\n* OK [UIDVALIDITY 7] valid\r\n* VANISHED 2:99\r\n",
                 STATUS,
@@ -1172,6 +1210,12 @@ mod tests {
                     .is_none()
             );
             assert!(s.history("o", "a", None, "").await.unwrap().is_empty());
+            m.progress.set(Instant::now() - 181 * SECOND);
+            m.watch_progress(Duration::from_millis(1)).await;
+            mirror.stalled().await.unwrap();
+            let status = s.status("o", "a").await.unwrap();
+            assert_eq!(status.text("phase"), "stalled");
+            assert_eq!(status.text("mode"), "POLL");
             let mut gone = wire(&[""]).await;
             mirror.discover(&mut gone, "imap", "", true).await.unwrap();
             assert!(s.folders("o", "a").await.unwrap().is_empty());
