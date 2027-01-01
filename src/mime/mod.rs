@@ -5,7 +5,7 @@ use std::{collections::HashMap, fmt, sync::LazyLock};
 mod charset;
 mod encode;
 mod html;
-pub use html::{Content, RemoteImage, message_content};
+pub use html::message_content;
 pub mod remote;
 use charset::{decode_text, normalize_words};
 pub use data_encoding::{BASE64, BASE64_NOPAD};

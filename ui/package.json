@@ -4,10 +4,10 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "build": "vite build && node scripts/service-worker.mjs",
-    "test": "node --test test/*.test.js",
-    "test:browser": "node scripts/verify-browser.mjs",
-    "test:performance": "node scripts/verify-performance.mjs"
+    "build": "vite build && bun scripts/service-worker.mjs",
+    "test": "bun test test/*.test.js",
+    "test:browser": "bun scripts/verify-browser.mjs && bun test/accounts.browser.js",
+    "test:performance": "bun scripts/verify-performance.mjs"
   },
   "dependencies": {
     "pdfjs-dist": "6.4.299",
