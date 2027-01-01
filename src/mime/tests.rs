@@ -1,0 +1,110 @@
+use super::*;
+
+#[test]
+fn raw_headers_and_plain_body() {
+    let message = parse(b"From: =?utf-8?Q?Andr=C3=A9?= <sender@example.com>\r\nTo: Team: a@one, b@two;\r\nDate: Sun, 02 Oct 2016 07:06:22 -0700 (PDT)\r\nSubject: =?iso-8859-1?Q?caf=E9?=\r\nMessage-ID: <a@test>\r\nIn-Reply-To: <b@test> <c@test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello plain\r\n").unwrap();
+    assert_eq!(message.from, "André <sender@example.com>");
+    assert_eq!(message.to, ["a@one", "b@two"]);
+    assert_eq!(message.subject, "café");
+    assert_eq!(message.date, Some(1475417182));
+    assert_eq!(message.date_offset, -25200);
+    assert_eq!(parse_date("02-Oct-2016 07:06:22 -0700"), message.date);
+    assert_eq!(message.message_id, "a@test");
+    assert_eq!(message.references, ["b@test", "c@test"]);
+    assert_eq!(message.body_plain, "hello plain\r\n");
+    assert_eq!(message.snippet, "hello plain");
+}
+
+#[test]
+fn related_images_with_either_disposition() {
+    for disposition in ["inline", "attachment; filename=logo.png"] {
+        let raw = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=related\r\n\r\n--related\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@mail\">\r\n--related\r\nContent-Type: image/png\r\nContent-ID: <logo@mail>\r\nContent-Disposition: {disposition}\r\nContent-Transfer-Encoding: base64\r\n\r\naW1hZ2UtYnl0ZXM=\r\n--related--\r\n"
+        );
+        let m = parse(raw.as_bytes()).unwrap();
+        assert_eq!(m.inline_images["logo@mail"], b"image-bytes");
+        assert!(m.body_html.contains("cid:logo@mail"));
+        assert_eq!(m.attachments.len(), usize::from(disposition != "inline"));
+    }
+}
+
+#[test]
+fn raw_multipart_and_filename_encodings() {
+    let m = parse(b"Content-Type: multipart/mixed; boundary=mail\r\n\r\n--mail\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nplain alternative\r\n--alt\r\nContent-Type: text/html\r\n\r\n<b>html alternative</b>\r\n--alt--\r\n--mail\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename*0*=utf-8''r%C3;\r\n filename*1*=%A9sum%C3%A9.bin\r\nContent-Transfer-Encoding: base64\r\n\r\nAQIDBA==\r\n--mail\r\nContent-Type: application/pdf; name=\"=?UTF-8?Q?r=C3=A9sum=C3=A9.pdf?=\"\r\n\r\nPDF\r\n--mail--\r\n").unwrap();
+    assert_eq!(m.body_plain, "plain alternative");
+    assert_eq!(m.body_html, "<b>html alternative</b>");
+    assert_eq!(m.attachments.len(), 2);
+    assert_eq!(m.attachments[0].filename, "résumé.bin");
+    assert_eq!(m.attachments[0].content, [1, 2, 3, 4]);
+    assert_eq!(m.attachments[1].filename, "résumé.pdf");
+}
+
+#[test]
+fn bounded_mime_and_invalid_encodings() {
+    assert!(matches!(
+        parse(&vec![0; MAX_MESSAGE_SIZE + 1]),
+        Err(Error::TooLarge)
+    ));
+    let header = "Content-Type: multipart/mixed; boundary=x\r\n\r\n";
+    assert!(parse(header.as_bytes()).is_err());
+    let many = format!("{header}{}--x--\r\n", "--x\r\n\r\na\r\n".repeat(MAX_PARTS));
+    assert!(matches!(parse(many.as_bytes()), Err(Error::TooComplex)));
+    let mut nested = "\r\nbody".to_owned();
+    for i in 0..=MAX_DEPTH {
+        nested = format!(
+            "Content-Type: multipart/mixed; boundary=x{i}\r\n\r\n--x{i}\r\n{nested}\r\n--x{i}--\r\n"
+        );
+    }
+    assert!(matches!(parse(nested.as_bytes()), Err(Error::TooComplex)));
+    assert!(parse(b"Content-Transfer-Encoding: bogus\r\n\r\nx").is_err());
+}
+
+#[test]
+fn go_charset_fixtures() {
+    // go-message 0.18.2 with charset.Reader: label, raw body hex, decoded UTF-8 hex.
+    for line in include_str!("charsets.txt").lines() {
+        let mut fields = line.split_whitespace();
+        let label = fields.next().unwrap();
+        let data = data_encoding::HEXLOWER
+            .decode(fields.next().unwrap().as_bytes())
+            .unwrap();
+        let mut raw = format!("Content-Type: text/plain; charset={label}\r\n\r\n").into_bytes();
+        raw.extend(data);
+        let got = parse(&raw)
+            .map(|m| data_encoding::HEXLOWER.encode(m.body_plain.as_bytes()))
+            .unwrap_or_else(|_| "error".to_owned());
+        assert_eq!(got, fields.next().unwrap(), "{label}");
+    }
+}
+
+#[test]
+fn single_envelope_mailbox() {
+    assert_eq!(
+        parse_address("\"Doe, Jane\" <jane@example.com>").unwrap(),
+        Address {
+            name: "Doe, Jane".into(),
+            address: "jane@example.com".into()
+        }
+    );
+    for bad in [
+        "a@x, b@y",
+        "x@z\r\nRCPT TO:<a@b>",
+        "x@z NOTIFY=SUCCESS",
+        "a@b@c",
+        "a..b@test",
+        "<a@b> SIZE=999",
+        "bad\0@x",
+        "x@z>",
+    ] {
+        assert!(parse_address(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn sync_metadata() {
+    let info=sync_headers(b"References: <root@test>\r\n <parent@test>\r\nList-Id: Notes <notes.test>\r\nList-Unsubscribe: <https://notes.test/unsubscribe>\r\nContent-Type: Multipart/Mixed; boundary=x\r\n\r\n");
+    assert!(info.has_attachments);
+    assert_eq!(info.references.unwrap(), ["root@test", "parent@test"]);
+    assert_eq!(info.list_id, "Notes <notes.test>");
+    assert!(!sync_headers(b"Content-Type: multipart/alternative\r\n\r\n").has_attachments);
+}

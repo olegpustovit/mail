@@ -1,1 +1,409 @@
-//! Ported from Go; see MIGRATION.md.
+//! MIME shared by IMAP, drafts and SMTP. Run full-message work on rt::blocking.
+use std::{collections::HashMap, fmt};
+
+use charset::Charset;
+pub use data_encoding::{BASE64, BASE64_NOPAD};
+use mailparse::{DispositionType, MailAddr, MailHeader, MailHeaderMap, body::Body};
+
+pub const MAX_MESSAGE_SIZE: usize = 20 << 20;
+const MAX_HEADERS: usize = 1 << 20;
+const MAX_PARTS: usize = 1024;
+const MAX_DEPTH: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    TooLarge,
+    TooComplex,
+    Malformed,
+    Charset(String),
+    Encoding(String),
+    Address,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => write!(
+                f,
+                "email message exceeds maximum size of {MAX_MESSAGE_SIZE} bytes"
+            ),
+            Self::TooComplex => f.write_str("message exceeds MIME limits"),
+            Self::Malformed => f.write_str("malformed MIME message"),
+            Self::Charset(name) => {
+                write!(f, "unknown charset: charset {name:?}: unsupported charset")
+            }
+            Self::Encoding(name) => write!(f, "encoding error: unhandled encoding {name:?}"),
+            Self::Address => f.write_str("mail: invalid address"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Message {
+    pub from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub date: Option<i64>,
+    pub date_offset: i32,
+    pub message_id: String,
+    pub references: Vec<String>,
+    pub body_plain: String,
+    pub body_html: String,
+    pub snippet: String,
+    pub attachments: Vec<Attachment>,
+    pub inline_images: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
+pub struct SyncHeaders {
+    pub references: Option<Vec<String>>,
+    pub list_id: String,
+    pub unsubscribe: String,
+    pub unsubscribe_post: String,
+    pub auto_submitted: String,
+    pub has_attachments: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Address {
+    pub name: String,
+    pub address: String,
+}
+
+pub fn decode_header(value: &str) -> String {
+    if !value.contains("=?") || value.len() > MAX_HEADERS {
+        return value.to_owned();
+    }
+    mailparse::parse_header(format!("X: {value}").as_bytes())
+        .map_or_else(|_| value.to_owned(), |(h, _)| h.get_value())
+}
+
+pub fn date_offset(value: &str) -> i32 {
+    let mut fields = value.split_ascii_whitespace();
+    fields.find(|f| f.contains(':'));
+    let Some(zone) = fields.next() else {
+        return 0;
+    };
+    if zone.len() == 5
+        && zone.starts_with(['+', '-'])
+        && let Ok(v) = zone.parse::<i32>()
+        && (-2359..=2359).contains(&v)
+        && (v % 100).abs() < 60
+    {
+        return (v / 100 * 60 + v % 100) * 60;
+    }
+    match zone {
+        "EDT" => -4 * 3600,
+        "EST" | "CDT" => -5 * 3600,
+        "CST" | "MDT" => -6 * 3600,
+        "MST" | "PDT" => -7 * 3600,
+        "PST" => -8 * 3600,
+        _ => 0,
+    }
+}
+
+pub fn parse_date(value: &str) -> Option<i64> {
+    if !value.contains(':') || value.len() > 1024 {
+        return None;
+    }
+    let value = value.trim();
+    let (date, rest) = value.split_once(' ')?;
+    if date.contains('-') {
+        return mailparse::dateparse(&format!("{} {rest}", date.replace('-', " "))).ok();
+    }
+    mailparse::dateparse(value).ok()
+}
+
+/// One envelope mailbox, never an address list or an SMTP path with parameters.
+pub fn parse_address(value: &str) -> Result<Address, Error> {
+    if value.len() > 4096 || value.chars().any(char::is_control) {
+        return Err(Error::Address);
+    }
+    let raw = format!("To: {value}");
+    let (h, _) = mailparse::parse_header(raw.as_bytes()).map_err(|_| Error::Address)?;
+    let a = mailparse::addrparse_header(&h)
+        .ok()
+        .and_then(|list| list.extract_single_info())
+        .ok_or(Error::Address)?;
+    let name = a.display_name.unwrap_or_default();
+    let address = a.addr;
+    let (local, domain) = address.rsplit_once('@').ok_or(Error::Address)?;
+    let dot_atom = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.contains("..")
+            && !s
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || "()<>@,;:\"\\[]".contains(c))
+    };
+    let ip_literal = domain
+        .strip_prefix('[')
+        .and_then(|d| d.strip_suffix(']'))
+        .is_some_and(|s| s.parse::<std::net::IpAddr>().is_ok());
+    if name.chars().any(char::is_control)
+        || address.len() > 254
+        || !dot_atom(local)
+        || !(dot_atom(domain) || ip_literal)
+    {
+        return Err(Error::Address);
+    }
+    Ok(Address { name, address })
+}
+
+fn addresses(headers: &[MailHeader<'_>], key: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let Some(list) = headers
+        .get_first_header(key)
+        .and_then(|h| mailparse::addrparse_header(h).ok())
+    else {
+        return result;
+    };
+    let mut add = |a: mailparse::SingleInfo| {
+        result.push(match a.display_name {
+            Some(name) if !name.is_empty() => format!("{name} <{}>", a.addr),
+            _ => a.addr,
+        })
+    };
+    for item in list.into_inner() {
+        match item {
+            MailAddr::Single(s) => add(s),
+            MailAddr::Group(g) => g.addrs.into_iter().for_each(&mut add),
+        }
+    }
+    result
+}
+
+fn headers(raw: &[u8]) -> Result<(Vec<MailHeader<'_>>, &[u8]), Error> {
+    let capped = &raw[..raw.len().min(MAX_HEADERS + 1)];
+    let (h, len) = mailparse::parse_headers(capped).map_err(|_| Error::Malformed)?;
+    if len > MAX_HEADERS || h.len() > 4096 {
+        return Err(Error::TooComplex);
+    }
+    Ok((h, &raw[len..]))
+}
+
+pub fn sync_headers(raw: &[u8]) -> SyncHeaders {
+    let Ok((h, _)) = headers(raw) else {
+        return SyncHeaders::default();
+    };
+    let value = |key| h.get_first_value(key).unwrap_or_default();
+    SyncHeaders {
+        references: h
+            .get_first_value("References")
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.split_whitespace()
+                    .map(|id| id.trim_matches(['<', '>']))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
+        list_id: value("List-Id"),
+        unsubscribe: value("List-Unsubscribe"),
+        unsubscribe_post: value("List-Unsubscribe-Post"),
+        auto_submitted: value("Auto-Submitted"),
+        has_attachments: mailparse::parse_content_type(&value("Content-Type")).mimetype
+            == "multipart/mixed",
+    }
+}
+
+fn decode_text(label: &str, data: Vec<u8>) -> Result<Vec<u8>, Error> {
+    let label = label.to_ascii_lowercase();
+    let label = match label.as_str() {
+        "utf-8" | "us-ascii" | "utf8" | "x-utf_8j" => return Ok(data),
+        "iso-8859-1" | "iso8859-1" | "ansi_x3.110-1983" | "latin1" => {
+            return Ok(charset::decode_latin1(&data).into_owned().into_bytes());
+        }
+        "utf-16" if !data.starts_with(&[0xff, 0xfe]) => "utf-16be",
+        "utf-7" => return Err(Error::Charset(label)),
+        other => other,
+    };
+    let codec = Charset::for_label_no_replacement(label.as_bytes())
+        .ok_or_else(|| Error::Charset(label.to_owned()))?;
+    Ok(codec
+        .decode_with_bom_removal(&data)
+        .0
+        .into_owned()
+        .into_bytes())
+}
+
+struct Reader {
+    message: Message,
+    parts: usize,
+    partial: bool,
+    got_plain: bool,
+}
+
+impl Reader {
+    fn part(&mut self, h: &[MailHeader<'_>], body: &[u8], depth: usize) -> Result<(), Error> {
+        self.parts += 1;
+        if depth > MAX_DEPTH || self.parts > MAX_PARTS {
+            return Err(Error::TooComplex);
+        }
+        let ty = h
+            .get_first_value("Content-Type")
+            .map(|v| mailparse::parse_content_type(&v))
+            .unwrap_or_default();
+        let kind = &ty.mimetype;
+        if kind.starts_with("multipart/") {
+            let boundary = ty
+                .params
+                .get("boundary")
+                .filter(|b| !b.is_empty() && b.len() <= 200 && !b.contains(['\n', '\r']))
+                .ok_or(Error::Malformed)?;
+            return self.multipart(body, format!("--{boundary}").as_bytes(), depth);
+        }
+        let disp = h
+            .get_first_value("Content-Disposition")
+            .map(|v| mailparse::parse_content_disposition(&v));
+        let text = kind.starts_with("text/");
+        let inline = match disp.as_ref().map(|d| &d.disposition) {
+            Some(DispositionType::Inline) => true,
+            Some(DispositionType::Attachment) => false,
+            _ => text,
+        };
+        if self.partial && (self.got_plain || !inline || !text) {
+            return Ok(());
+        }
+        let encoding = h
+            .get_first_value("Content-Transfer-Encoding")
+            .map(|s| s.to_ascii_lowercase());
+        let mut data = match encoding.as_deref().unwrap_or("") {
+            "" | "7bit" | "8bit" | "binary" => body.to_vec(),
+            "base64" | "quoted-printable" => match Body::new(body, &ty, &encoding) {
+                Body::Base64(b) | Body::QuotedPrintable(b) => {
+                    b.get_decoded().map_err(|_| Error::Malformed)?
+                }
+                _ => return Err(Error::Malformed),
+            },
+            other => return Err(Error::Encoding(other.to_owned())),
+        };
+        if text {
+            data = decode_text(&ty.charset, data)?;
+        }
+        let id = h.get_first_value("Content-ID").unwrap_or_default();
+        let id = id.trim_matches(['<', '>']);
+        let message = &mut self.message;
+        if !id.is_empty() && (!inline || kind.starts_with("image/")) {
+            message.inline_images.insert(id.to_owned(), data.clone());
+        }
+        if inline {
+            if kind.starts_with("text/plain") || kind.starts_with("text/html") {
+                let content = String::from_utf8(data)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                if kind.starts_with("text/plain") {
+                    message.body_plain = content;
+                    self.got_plain = true;
+                } else {
+                    message.body_html = content;
+                }
+            }
+        } else if let Some(name) = disp
+            .as_ref()
+            .and_then(|d| d.params.get("filename"))
+            .or_else(|| ty.params.get("name"))
+            .filter(|s| !s.is_empty())
+        {
+            message.attachments.push(Attachment {
+                filename: decode_header(name),
+                mime_type: ty.mimetype,
+                content: data,
+            });
+        }
+        Ok(())
+    }
+
+    // Walk boundaries lazily: enforce depth and part budgets before building a MIME tree.
+    fn multipart(&mut self, body: &[u8], marker: &[u8], depth: usize) -> Result<(), Error> {
+        let mut offset = 0;
+        let mut start = None;
+        for line in body.split_inclusive(|&b| b == b'\n') {
+            let here = offset;
+            offset += line.len();
+            let Some(tail) = line.strip_prefix(marker) else {
+                continue;
+            };
+            let tail = tail.trim_ascii_end();
+            if !tail.is_empty() && tail != b"--" {
+                continue;
+            }
+            if let Some(first) = start {
+                let part = &body[first..here];
+                let raw = part
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| part.strip_suffix(b"\n"))
+                    .unwrap_or(part);
+                let (h, data) = headers(raw)?;
+                self.part(&h, data, depth + 1)?;
+            }
+            if tail == b"--" {
+                return Ok(());
+            }
+            start = Some(offset);
+        }
+        if self.partial
+            && let Some(first) = start
+        {
+            let (h, data) = headers(&body[first..])?;
+            return self.part(&h, data, depth + 1);
+        }
+        Err(Error::Malformed)
+    }
+}
+
+pub fn parse(raw: &[u8]) -> Result<Message, Error> {
+    if raw.len() > MAX_MESSAGE_SIZE {
+        return Err(Error::TooLarge);
+    }
+    let (h, body) = headers(raw)?;
+    let value = |key| h.get_first_value(key).unwrap_or_default();
+    let mut reader = Reader {
+        message: Message {
+            subject: value("Subject"),
+            date: parse_date(&value("Date")),
+            date_offset: date_offset(&value("Date")),
+            from: addresses(&h, "From").into_iter().next().unwrap_or_default(),
+            to: addresses(&h, "To"),
+            cc: addresses(&h, "Cc"),
+            bcc: addresses(&h, "Bcc"),
+            message_id: mailparse::msgidparse(&value("Message-ID"))
+                .ok()
+                .and_then(|v| v.first().cloned())
+                .unwrap_or_default(),
+            references: mailparse::msgidparse(&value("In-Reply-To"))
+                .map(|v| v.to_vec())
+                .unwrap_or_default(),
+            ..Message::default()
+        },
+        parts: 0,
+        partial: false,
+        got_plain: false,
+    };
+    reader.part(&h, body, 0)?;
+    let mut message = reader.message;
+    let snippet = if message.body_plain.is_empty() {
+        &message.subject
+    } else {
+        message.body_plain.trim()
+    };
+    message.snippet = if snippet.len() > 200 {
+        format!("{}...", &snippet[..snippet.floor_char_boundary(197)])
+    } else {
+        snippet.to_owned()
+    };
+    Ok(message)
+}
+
+#[cfg(test)]
+mod tests;

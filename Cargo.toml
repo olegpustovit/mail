@@ -14,6 +14,9 @@ mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", featur
 mote-tls = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }
 mote-auth = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3", features = ["tls"] }
 mote-mcp = { git = "https://github.com/olegpustovit/mote", tag = "v0.6.3" }
+mailparse = "0.20"
+data-encoding = "2.11"
+charset = "0.1.3"
 
 [dev-dependencies]
 # `mote_pg::test` gives each test a schema of its own.
