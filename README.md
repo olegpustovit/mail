@@ -20,7 +20,7 @@ Requires stable Rust, the [mote](https://github.com/olegpustovit/mote) CLI, Bun,
 cp .env.example .env
 # Set MAIL_* values; export them into the process environment.
 mote build --target "$(uname -m)"
-./dist/mail
+./dist/mail-$(uname -m)
 ```
 
 `mail` reads environment variables directly. `mail stdio` also reads `.env`.

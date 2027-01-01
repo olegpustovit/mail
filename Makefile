@@ -27,7 +27,8 @@ check: test parity
 
 release-stage:
 	$(MOTE) ui
-	MAIL_VERSION=$$(git rev-parse --short HEAD) $(MOTE) build --shipping
+	# The build may run in a container, which does not see this shell's environment.
+	$(MOTE) build --shipping -- --config "env.MAIL_VERSION='$$(git rev-parse --short HEAD)'"
 	rm -rf .release
 	mkdir .release
 	cp dist/mail-aarch64 .release/mail-server
