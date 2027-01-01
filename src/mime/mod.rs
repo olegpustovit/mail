@@ -431,7 +431,7 @@ impl Reader {
     }
 }
 
-fn message_ids(value: &str) -> Vec<String> {
+pub(crate) fn message_ids(value: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut rest = value.trim();
     while !rest.is_empty() {
