@@ -14,8 +14,12 @@ SELECT coalesce((SELECT age FROM oldest),0) AS "last_progress_age_sec!",
     count(*) AS "reconnects_1h!" FROM mail_changelog
 WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '1 hour';
 
--- name: cache_body(key, owner, account, plain, html, images)
-UPDATE mail_messages SET body_cached = true, data = data || jsonb_build_object('bodyPlain', $4::text, 'bodyHTML', $5::text, 'inlineImages', $6::jsonb) WHERE key = $1 AND owner = $2 AND account = $3;
+-- name: cache_body(key, owner, account, plain, html, images) -> Document
+UPDATE mail_messages SET body_cached = true, data = data || jsonb_build_object('bodyPlain', $4::text, 'bodyHTML', $5::text, 'inlineImages', $6::jsonb) WHERE key = $1 AND owner = $2 AND account = $3 RETURNING data;
+
+-- name: cached_fingerprint(key, owner, account, fingerprint)
+UPDATE mail_messages SET data=jsonb_set(data,'{_fingerprint}',to_jsonb($4::text))
+WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprint' IS DISTINCT FROM $4;
 
 -- name: message(owner, account, key) -> Message
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3;
@@ -107,7 +111,7 @@ DELETE FROM mail_sync_status m USING mail_changelog c WHERE c.id=$1 AND m.owner=
 -- name: remove_preferences(id)
 DELETE FROM mail_preferences m USING mail_changelog c WHERE c.id=$1 AND m.id=c.owner;
 
--- name: put_message(id) -> Applied
+-- name: put_message(id)
 INSERT INTO mail_messages (key, owner, account, folder, uid, uidvalidity, flags, date, thread_id, message_id, subject_key, body_cached, data)
 SELECT key,owner,account,coalesce(d->>'folder',''),d->>'id',(d->>'uidValidity')::bigint,
     CASE WHEN jsonb_typeof(d->'flags')='array' THEN ARRAY(SELECT jsonb_array_elements_text(d->'flags')) END,
@@ -118,7 +122,8 @@ ON CONFLICT (key) DO UPDATE SET owner = EXCLUDED.owner, account = EXCLUDED.accou
 	uidvalidity = EXCLUDED.uidvalidity, flags = EXCLUDED.flags, date = EXCLUDED.date, thread_id = EXCLUDED.thread_id, message_id = EXCLUDED.message_id,
 	subject_key = EXCLUDED.subject_key,
 	data = EXCLUDED.data || CASE WHEN mail_messages.body_cached THEN jsonb_strip_nulls(jsonb_build_object('bodyPlain', mail_messages.data->'bodyPlain', 'bodyHTML', mail_messages.data->'bodyHTML', 'inlineImages', mail_messages.data->'inlineImages')) ELSE '{}'::jsonb END,
-	body_cached = mail_messages.body_cached OR EXCLUDED.body_cached RETURNING key;
+	body_cached = mail_messages.body_cached OR EXCLUDED.body_cached
+RETURNING key, CASE WHEN body_cached THEN data END AS cached;
 
 -- name: put_folder(id) -> Applied
 INSERT INTO mail_folders(id,owner,account,name,data)

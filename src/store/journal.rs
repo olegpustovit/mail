@@ -268,6 +268,44 @@ pub(super) async fn insert_job(db: &mut Pg, owner: &str, account: &str, raw: &st
     sql::insert_rule(db, owner, account, raw).await?;
     Ok(())
 }
+// Go hashes the full cached Email on restart. Only its hash belongs in the mirror;
+// putting bodies in the journal would also expose them on activity and SSE.
+async fn cached_fingerprint(
+    db: &mut Pg,
+    owner: &str,
+    account: &str,
+    key: &str,
+    raw: String,
+) -> Result<()> {
+    let fp = mote::rt::blocking(move || super::fingerprint(&Doc::parse(&raw)?))
+        .await
+        .map_err(mote_pg::Error::from)??;
+    sql::cached_fingerprint(db, key, owner, account, &fp).await?;
+    Ok(())
+}
+
+pub async fn cache_body(
+    db: &mut Pg,
+    key: &str,
+    owner: &str,
+    account: &str,
+    plain: &str,
+    html: &str,
+    images: &str,
+) -> Result<()> {
+    let mut tx = db.transaction().await?;
+    let mut row = None;
+    sql::cache_body(&mut tx, key, owner, account, plain, html, images, |r| {
+        row = Some(r.data.0.to_owned())
+    })
+    .await?;
+    if let Some(raw) = row {
+        cached_fingerprint(&mut tx, owner, account, key, raw).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn apply_batch(db: &mut Pg, entries: &[Entry]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -291,10 +329,17 @@ async fn apply_batch(db: &mut Pg, entries: &[Entry]) -> Result<()> {
             ("pref", "del") => sql::remove_preferences(&mut tx, id).await?,
             (entity, _) => {
                 let (count, reason) = match entity {
-                    "msg" => (
-                        sql::put_message(&mut tx, id, |_| {}).await?,
-                        "invalid mail message journal scope",
-                    ),
+                    "msg" => {
+                        let mut cached = None;
+                        let count = sql::put_message(&mut tx, id, |r| {
+                            cached = r.cached.map(|v| (r.key.to_owned(), v.0.to_owned()));
+                        })
+                        .await?;
+                        if let Some((key, raw)) = cached {
+                            cached_fingerprint(&mut tx, &e.owner, &e.account, &key, raw).await?;
+                        }
+                        (count, "invalid mail message journal scope")
+                    }
                     "folder" => (
                         sql::put_folder(&mut tx, id, |_| {}).await?,
                         "invalid folder journal scope",

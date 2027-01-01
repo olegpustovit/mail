@@ -8,7 +8,7 @@ pub struct Doc(BTreeMap<String, String>);
 
 pub(super) fn quote(text: &str) -> String {
     let mut out = vec![];
-    json::str(&mut out, text.as_bytes());
+    crate::imap::json_string(&mut out, text);
     String::from_utf8(out).unwrap()
 }
 fn encode(v: Val<'_>) -> String {

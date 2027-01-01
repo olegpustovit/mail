@@ -14,6 +14,7 @@ mod search;
 mod tests;
 mod wire;
 
+pub(crate) use email::string as json_string;
 pub use email::{Attachment, Email};
 pub use events::{EventKind, SyncEvent};
 pub use folders::{FolderInfo, StorageQuota};

@@ -368,7 +368,7 @@ impl Mailbox {
             .await?;
             e = value;
             if let Ok(mut db) = pg::get().await {
-                let _ = sql::cache_body(
+                let _ = store::cache_body(
                     &mut db,
                     &key,
                     &self.owner,

@@ -42,7 +42,7 @@ pub struct Email {
 }
 
 // Fingerprints hash Go encoding/json bytes, including HTML and JS line escapes.
-fn string(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn string(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
     let mut start = 0;
     for (i, c) in s.char_indices() {

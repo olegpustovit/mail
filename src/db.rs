@@ -980,6 +980,7 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         Ok(rows)
     }
 
+    /// Calls `row` for each row and returns how many there were.
     pub async fn cache_body(
         db: &mut Pg,
         key: &str,
@@ -988,8 +989,9 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
         plain: &str,
         html: &str,
         images: &str,
-    ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_messages SET body_cached = true, data = data || jsonb_build_object('bodyPlain', $4::text, 'bodyHTML', $5::text, 'inlineImages', $6::jsonb) WHERE key = $1 AND owner = $2 AND account = $3";
+        mut row: impl FnMut(Document<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"UPDATE mail_messages SET body_cached = true, data = data || jsonb_build_object('bodyPlain', $4::text, 'bodyHTML', $5::text, 'inlineImages', $6::jsonb) WHERE key = $1 AND owner = $2 AND account = $3 RETURNING data";
         let params = [
             Param::Text(key),
             Param::Text(owner),
@@ -997,6 +999,32 @@ WHERE entity='status' AND status_phase='reconnecting' AND at >= now()-interval '
             Param::Text(plain),
             Param::Text(html),
             Param::Jsonb(images),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match Document::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
+    pub async fn cached_fingerprint(
+        db: &mut Pg,
+        key: &str,
+        owner: &str,
+        account: &str,
+        fingerprint: &str,
+    ) -> Result<(), Error> {
+        static SQL: &str = r"UPDATE mail_messages SET data=jsonb_set(data,'{_fingerprint}',to_jsonb($4::text))
+WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprint' IS DISTINCT FROM $4";
+        let params = [
+            Param::Text(key),
+            Param::Text(owner),
+            Param::Text(account),
+            Param::Text(fingerprint),
         ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
@@ -1750,6 +1778,62 @@ FROM mail_changelog WHERE owner=$1 AND account=$2 AND committed"#;
         Ok(())
     }
 
+    pub struct PutMessage<'a> {
+        pub key: &'a str,
+        pub cached: Option<Json<'a>>,
+    }
+
+    impl<'a> PutMessage<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                key: super::need(r.text()?, "key")?,
+                cached: r.jsonb()?.map(Json),
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"key\":");
+            json::str(out, self.key.as_bytes());
+            out.extend_from_slice(b",\"cached\":");
+            match self.cached {
+                Some(v) => out.extend_from_slice(v.0.as_bytes()),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn put_message(
+        db: &mut Pg,
+        id: &str,
+        mut row: impl FnMut(PutMessage<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"INSERT INTO mail_messages (key, owner, account, folder, uid, uidvalidity, flags, date, thread_id, message_id, subject_key, body_cached, data)
+SELECT key,owner,account,coalesce(d->>'folder',''),d->>'id',(d->>'uidValidity')::bigint,
+    CASE WHEN jsonb_typeof(d->'flags')='array' THEN ARRAY(SELECT jsonb_array_elements_text(d->'flags')) END,
+    (d->>'date')::timestamptz,coalesce(d->>'threadId',''),coalesce(d->>'messageId',''),coalesce(d->>'_subjectKey',''),coalesce((d->>'_bodyCached')::bool,false),d
+FROM (SELECT key,owner,account,data->'message' AS d FROM mail_changelog WHERE id=$1) j
+WHERE d->>'_owner'=owner AND d->>'_account'=account
+ON CONFLICT (key) DO UPDATE SET owner = EXCLUDED.owner, account = EXCLUDED.account, folder = EXCLUDED.folder, uid = EXCLUDED.uid,
+	uidvalidity = EXCLUDED.uidvalidity, flags = EXCLUDED.flags, date = EXCLUDED.date, thread_id = EXCLUDED.thread_id, message_id = EXCLUDED.message_id,
+	subject_key = EXCLUDED.subject_key,
+	data = EXCLUDED.data || CASE WHEN mail_messages.body_cached THEN jsonb_strip_nulls(jsonb_build_object('bodyPlain', mail_messages.data->'bodyPlain', 'bodyHTML', mail_messages.data->'bodyHTML', 'inlineImages', mail_messages.data->'inlineImages')) ELSE '{}'::jsonb END,
+	body_cached = mail_messages.body_cached OR EXCLUDED.body_cached
+RETURNING key, CASE WHEN body_cached THEN data END AS cached";
+        let params = [Param::Text(id)];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match PutMessage::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
     pub struct Applied<'a> {
         pub key: &'a str,
     }
@@ -1767,35 +1851,6 @@ FROM mail_changelog WHERE owner=$1 AND account=$2 AND committed"#;
             json::str(out, self.key.as_bytes());
             out.push(b'}');
         }
-    }
-
-    /// Calls `row` for each row and returns how many there were.
-    pub async fn put_message(
-        db: &mut Pg,
-        id: &str,
-        mut row: impl FnMut(Applied<'_>),
-    ) -> Result<u32, Error> {
-        static SQL: &str = r"INSERT INTO mail_messages (key, owner, account, folder, uid, uidvalidity, flags, date, thread_id, message_id, subject_key, body_cached, data)
-SELECT key,owner,account,coalesce(d->>'folder',''),d->>'id',(d->>'uidValidity')::bigint,
-    CASE WHEN jsonb_typeof(d->'flags')='array' THEN ARRAY(SELECT jsonb_array_elements_text(d->'flags')) END,
-    (d->>'date')::timestamptz,coalesce(d->>'threadId',''),coalesce(d->>'messageId',''),coalesce(d->>'_subjectKey',''),coalesce((d->>'_bodyCached')::bool,false),d
-FROM (SELECT key,owner,account,data->'message' AS d FROM mail_changelog WHERE id=$1) j
-WHERE d->>'_owner'=owner AND d->>'_account'=account
-ON CONFLICT (key) DO UPDATE SET owner = EXCLUDED.owner, account = EXCLUDED.account, folder = EXCLUDED.folder, uid = EXCLUDED.uid,
-	uidvalidity = EXCLUDED.uidvalidity, flags = EXCLUDED.flags, date = EXCLUDED.date, thread_id = EXCLUDED.thread_id, message_id = EXCLUDED.message_id,
-	subject_key = EXCLUDED.subject_key,
-	data = EXCLUDED.data || CASE WHEN mail_messages.body_cached THEN jsonb_strip_nulls(jsonb_build_object('bodyPlain', mail_messages.data->'bodyPlain', 'bodyHTML', mail_messages.data->'bodyHTML', 'inlineImages', mail_messages.data->'inlineImages')) ELSE '{}'::jsonb END,
-	body_cached = mail_messages.body_cached OR EXCLUDED.body_cached RETURNING key";
-        let params = [Param::Text(id)];
-        let mut failed = Ok(());
-        let rows = db
-            .query(SQL, &params, |r| match Applied::read(r) {
-                Ok(read) => row(read),
-                Err(e) => failed = Err(e),
-            })
-            .await?;
-        failed?;
-        Ok(rows)
     }
 
     /// Calls `row` for each row and returns how many there were.

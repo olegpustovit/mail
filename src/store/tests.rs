@@ -47,6 +47,64 @@ fn go_identity_and_fingerprint() {
 }
 
 #[test]
+fn cached_activity_survives_go_rollback() {
+    run(async |_, db| {
+        // Metadata and both fingerprints from Go, before and after MCP mark_read.
+        let mut d = Doc::parse(
+            r#"{"cc":[],"id":"2","to":["first@example.test"],"bcc":[],"date":"2024-01-02T12:02:00Z","from":"\"Alex\" <alex@example.test>","size":209,"folder":"INBOX","unread":true,"snippet":"Hello Notice","subject":"Notice","threadId":"BqFxQM7RBOdlDcwd1DrSKp5Ut7w8nIP9BVTMsl028WM","messageId":"first-2@example.test","uidValidity":42}"#,
+        )?;
+        let key = message_key("o", "a", "INBOX", 42, "2");
+        d.set("key", &key);
+        d.set("_owner", "o");
+        d.set("_account", "a");
+        let mut writer = write("o").await;
+        writer
+            .commit(
+                db,
+                "a",
+                "imap",
+                "",
+                &mut [Change::put("msg", &key, d.clone())],
+            )
+            .await?;
+        cache_body(db, &key, "o", "a", "Hello Notice\r\n", "", "null").await?;
+        sql::cached(db, "o", "a", &key, |r| {
+            assert_eq!(
+                r.metadata().unwrap().text("_fingerprint"),
+                "CwyfjCA2NRZ5RSWVywVKwGJ1NXoRGScTJqEJOSaSj1c"
+            );
+        })
+        .await?;
+        d.set_raw("unread", "false")?;
+        d.set_strings("flags", &[r"\Seen".into()]);
+        d.set("_fingerprint", &fingerprint(&d)?);
+        let seq = writer
+            .commit(db, "a", "mcp:x", "", &mut [Change::put("msg", &key, d)])
+            .await?;
+        assert_eq!(
+            sql::cached(db, "o", "a", &key, |r| {
+                let row = r.metadata().unwrap();
+                assert_eq!(
+                    row.text("_fingerprint"),
+                    "y0wUzYkqeTkTYi1s1R3AuHXYLHuLO4BaHQGxQA093E8"
+                );
+                assert_eq!(row.raw("syncId"), Some(seq.to_string().as_str()));
+            })
+            .await?,
+            1
+        );
+        assert_eq!(
+            sql::changes(db, "o", "a", 0, |r| assert!(
+                !r.data.0.contains("bodyPlain")
+            ))
+            .await?,
+            2
+        );
+        Ok(())
+    });
+}
+
+#[test]
 fn journal_recovery_and_threading() {
     run(async |schema, db| {
         let mut mail = vec![];
@@ -78,14 +136,14 @@ fn journal_recovery_and_threading() {
             .await?;
         assert_eq!(sql::thread(db, "o", "a", &thread, |_| {}).await?, 4);
         assert_eq!(sql::changes(db, "other", "a", 0, |_| panic!()).await?, 0);
-        sql::cache_body(
+        cache_body(
             db,
             &message_key("o", "a", "INBOX", 7, "1"),
             "o",
             "a",
             "private",
             "html",
-            "[]",
+            "{}",
         )
         .await?;
         assert_eq!(
@@ -145,7 +203,7 @@ fn scoped_cache_survives_metadata_without_leaking_to_journal() {
         let mut changes = [message("42")];
         owner.commit(db, "a", "imap", "", &mut changes).await?;
         let key = changes[0].key.clone();
-        sql::cache_body(db, &key, "o", "a", "private", "", "null").await?;
+        cache_body(db, &key, "o", "a", "private", "", "null").await?;
         changes[0]
             .document
             .as_mut()

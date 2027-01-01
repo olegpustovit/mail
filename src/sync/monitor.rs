@@ -880,6 +880,20 @@ impl Mirror<'_> {
                 let Some(before) = docs.remove(&k) else {
                     continue;
                 };
+                // Go's persisted fingerprint may include a body. Compare just what FLAGS can change.
+                let broken = bad.contains(&imap::parse_uid(&update.id)?);
+                let mut flags = before.strings("flags")?;
+                flags.sort_unstable();
+                let mut incoming = update.flags.clone();
+                incoming.sort_unstable();
+                if flags == incoming
+                    && yes(&before, "unread") == update.unread
+                    && before.text("flagColor") == update.flag_color
+                    && number::<u64>(&before, "modSeq") == update.mod_seq
+                    && (!broken || yes(&before, "_broken"))
+                {
+                    continue;
+                }
                 let mut next = before.clone();
                 mailbox::update_flags(&mut next, &update)?;
                 if update.mod_seq == 0 {
@@ -887,19 +901,14 @@ impl Mirror<'_> {
                 } else {
                     set(&mut next, "modSeq", update.mod_seq)?
                 }
-                if bad.contains(&imap::parse_uid(&update.id)?) {
+                if broken {
                     set(&mut next, "_broken", true)?
                 }
-                let fp = store::fingerprint(&next)?;
-                if before.text("_fingerprint") != fp
-                    || yes(&before, "_broken") != yes(&next, "_broken")
-                {
-                    next.set("_fingerprint", &fp);
-                    changes.push(Change {
-                        before: Some(before),
-                        ..Change::put("msg", k, next)
-                    })
-                }
+                next.set("_fingerprint", &store::fingerprint(&next)?);
+                changes.push(Change {
+                    before: Some(before),
+                    ..Change::put("msg", k, next)
+                })
             }
         }
         let complete = known.len() >= info.total as usize;
@@ -1084,7 +1093,7 @@ mod tests {
                     .all(|(_, v)| !v.contains("arrival") && !v.contains("_owner"))
             );
             let key = boot.messages[0].text("key");
-            sql::cache_body(
+            store::cache_body(
                 &mut *pg::get().await?,
                 &key,
                 "o",
@@ -1093,7 +1102,20 @@ mod tests {
                 "",
                 r#"{"one":"AQI="}"#,
             )
-            .await?;
+            .await
+            .unwrap();
+            let mut unchanged = wire(&[STATUS, SELECT, FLAGS, STATUS]).await;
+            mirror
+                .reconcile(&mut unchanged, "INBOX", "imap", "", Work::Full)
+                .await
+                .unwrap();
+            assert!(
+                s.changes("o", "a", boot.cursor)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|(_, raw)| Doc::parse(raw).unwrap().text("entity") != "msg")
+            );
             let mut mailbox = Mailbox {
                 s: s.clone(),
                 owner: "o".into(),
