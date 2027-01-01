@@ -30,4 +30,4 @@ release-stage:
 	MAIL_VERSION=$$(git rev-parse --short HEAD) $(MOTE) build --shipping
 	rm -rf .release
 	mkdir .release
-	cp dist/mail .release/mail-server
+	cp dist/mail-aarch64 .release/mail-server
