@@ -22,7 +22,7 @@ UPDATE mail_messages SET data=jsonb_set(data,'{_fingerprint}',to_jsonb($4::text)
 WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprint' IS DISTINCT FROM $4;
 
 -- name: message(owner, account, key) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3;
 
 -- name: cached(owner, account, key) -> Message
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3 AND body_cached;
@@ -49,13 +49,13 @@ SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",false AS "bo
 SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 ORDER BY date DESC,key;
 
 -- name: with_flag(owner, account, flag) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key;
 
 -- name: rule_preview(owner, account, folder) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500;
 
 -- name: rule_page(owner, account, folder, validity, after) -> Message
-SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200;
+SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200;
 
 -- name: allocate(owner, amount)
 INSERT INTO mail_sync_counters (owner, value) VALUES ($1, $2) ON CONFLICT (owner) DO UPDATE SET value = mail_sync_counters.value + $2 RETURNING value;
@@ -195,7 +195,7 @@ FROM mail_moves WHERE owner=$1 AND account=$2 AND state IN ('snoozed','moved','m
 AND (marker=ANY($6) OR (cur_folder,cur_uid,cur_validity) IN (SELECT * FROM unnest($3::text[],$4::text[],$5::bigint[]))) ORDER BY created;
 
 -- name: pause_moves(id, owner)
-UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2;
+UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2 AND next_attempt<=now();
 
 -- name: insert_rename(id, owner, account, actor, transaction, from_name, to_name, delimiter, generations, validity, state, next_attempt, created, expires?, references_updated, error)
 INSERT INTO mail_folder_ops (id, owner, account, actor, transaction, from_name, to_name, delimiter, generations, validity, state, next_attempt, created, expires, references_updated, error)
@@ -317,8 +317,9 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20;
 -- name: reschedule(id, owner, account, until?)
 UPDATE mail_moves SET until=$4,next_attempt=$4 WHERE id=$1 AND owner=$2 AND account=$3 AND state='snoozed' RETURNING id;
 
--- name: wake(id, owner, account, target, undo)
-UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3;
+-- name: wake(id, owner, account, target, undo, automatic)
+UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3
+AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_attempt<=now()));
 
 -- name: move_error(id, owner, account, permanent)
 UPDATE mail_moves SET
@@ -327,7 +328,7 @@ UPDATE mail_moves SET
     state=CASE WHEN $4 THEN 'failed' ELSE state END WHERE id=$1 AND owner=$2 AND account=$3;
 
 -- name: move_paused(id, owner, account)
-UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled');
+UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled') AND next_attempt<=now();
 
 -- name: rename_pending(owner, account)
 SELECT EXISTS(SELECT FROM mail_folder_ops WHERE owner=$1 AND account=$2 AND state='pending') AS "pending!";
@@ -417,14 +418,17 @@ SELECT "cursor" AS seq FROM mail_push_devices WHERE id=$1 AND owner=$2 AND accou
 -- name: remove_device(id, owner, account)
 DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND account=$3;
 
--- name: drop_device(id, owner, session)
-DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3;
+-- name: current_device(id, owner, session, payload)
+SELECT id FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4;
 
--- name: push_unavailable(id, owner, session)
-UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3;
+-- name: drop_device(id, owner, session, payload)
+DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4;
 
--- name: advance_device(id, owner, session, cursor, next_attempt, error)
-UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3;
+-- name: push_unavailable(id, owner, session, payload)
+UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4;
+
+-- name: advance_device(id, owner, session, cursor, next_attempt, error, payload)
+UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$7;
 
 -- name: preferences(owner)
 SELECT '{"theme":"system","signal":false,"density":"default","readingFont":"sans","motion":"system","keyPreset":"gmail","keymap":{},"notifications":"none","quietHours":false,"quietStart":"22:00","quietEnd":"07:30","undoSeconds":10,"remoteContent":"block","allowedSenders":[],"stripTracking":true,"vip":[],"identities":[],"rules":[]}'::jsonb || coalesce((SELECT data FROM mail_preferences WHERE id=$1),'{}') AS "data!";

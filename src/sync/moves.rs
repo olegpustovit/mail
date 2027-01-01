@@ -339,6 +339,7 @@ impl Mailbox {
                         &self.account,
                         &target,
                         undo,
+                        self.actor == "system",
                     )
                     .await?;
                 }
@@ -536,7 +537,7 @@ pub(super) mod tests {
                 sql::due_move(&mut db, |r| assert_eq!(r.state, "snoozed")).await?,
                 1
             );
-            sql::wake(&mut db, "move", "owner", "account", "INBOX", false).await?;
+            sql::wake(&mut db, "move", "owner", "account", "INBOX", false, true).await?;
             let (mut mail, log) = peer(&[
                 INBOX,
                 "* 1 FETCH (UID 5 FLAGS ($terminalmail_testr))\r\n",
@@ -616,7 +617,7 @@ pub(super) mod tests {
             let job = reload().await;
             assert_eq!(job.state, "moved");
             assert_eq!(job.current.id, "3");
-            sql::wake(&mut db, "move", "owner", "account", "INBOX", true).await?;
+            sql::wake(&mut db, "move", "owner", "account", "INBOX", true, false).await?;
             // Return succeeded before the database checkpoint. Reconcile by the
             // second marker, then fail the first cleanup command.
             let (mut mail, log) = peer(&[

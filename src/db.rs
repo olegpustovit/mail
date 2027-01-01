@@ -1061,8 +1061,7 @@ WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprin
         key: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str =
-            r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND key=$3"#;
         let params = [Param::Text(owner), Param::Text(account), Param::Text(key)];
         let mut failed = Ok(());
         let rows = db
@@ -1280,7 +1279,7 @@ WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprin
         flag: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND $3=ANY(flags) ORDER BY date DESC,key"#;
         let params = [Param::Text(owner), Param::Text(account), Param::Text(flag)];
         let mut failed = Ok(());
         let rows = db
@@ -1301,7 +1300,7 @@ WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprin
         folder: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 ORDER BY date DESC,key LIMIT 500"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),
@@ -1328,7 +1327,7 @@ WHERE key=$1 AND owner=$2 AND account=$3 AND body_cached AND data->>'_fingerprin
         after: &str,
         mut row: impl FnMut(Message<'_>),
     ) -> Result<u32, Error> {
-        static SQL: &str = r"SELECT data, body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200";
+        static SQL: &str = r#"SELECT data-ARRAY['bodyPlain','bodyHTML','inlineImages'] AS "data!",body_cached FROM mail_messages WHERE owner=$1 AND account=$2 AND folder=$3 AND uidvalidity=$4 AND key>$5 ORDER BY key LIMIT 200"#;
         let params = [
             Param::Text(owner),
             Param::Text(account),
@@ -2485,7 +2484,7 @@ AND (marker=ANY($6) OR (cur_folder,cur_uid,cur_validity) IN (SELECT * FROM unnes
     }
 
     pub async fn pause_moves(db: &mut Pg, id: &str, owner: &str) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2";
+        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '30 seconds' WHERE id=$1 AND owner=$2 AND next_attempt<=now()";
         let params = [Param::Text(id), Param::Text(owner)];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
@@ -3491,14 +3490,17 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         account: &str,
         target: &str,
         undo: bool,
+        automatic: bool,
     ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3";
+        static SQL: &str = r"UPDATE mail_moves SET state='waking',return_target=$4,undo=$5,next_attempt=now() WHERE id=$1 AND owner=$2 AND account=$3
+AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_attempt<=now()))";
         let params = [
             Param::Text(id),
             Param::Text(owner),
             Param::Text(account),
             Param::Text(target),
             Param::Bool(undo),
+            Param::Bool(automatic),
         ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
@@ -3531,7 +3533,7 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         owner: &str,
         account: &str,
     ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled')";
+        static SQL: &str = r"UPDATE mail_moves SET next_attempt=now()+interval '1 minute',error='Relocation is paused; check the connected account and message location.' WHERE id=$1 AND owner=$2 AND account=$3 AND state NOT IN ('failed','cancelled') AND next_attempt<=now()";
         let params = [Param::Text(id), Param::Text(owner), Param::Text(account)];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
@@ -4135,14 +4137,67 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         Ok(())
     }
 
+    pub struct CurrentDevice<'a> {
+        pub id: &'a str,
+    }
+
+    impl<'a> CurrentDevice<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                id: super::need(r.text()?, "id")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"id\":");
+            json::str(out, self.id.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn current_device(
+        db: &mut Pg,
+        id: &str,
+        owner: &str,
+        session: &str,
+        payload: &[u8],
+        mut row: impl FnMut(CurrentDevice<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT id FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4";
+        let params = [
+            Param::Text(id),
+            Param::Text(owner),
+            Param::Text(session),
+            Param::Bytea(payload),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match CurrentDevice::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
     pub async fn drop_device(
         db: &mut Pg,
         id: &str,
         owner: &str,
         session: &str,
+        payload: &[u8],
     ) -> Result<(), Error> {
-        static SQL: &str = r"DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3";
-        let params = [Param::Text(id), Param::Text(owner), Param::Text(session)];
+        static SQL: &str =
+            r"DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4";
+        let params = [
+            Param::Text(id),
+            Param::Text(owner),
+            Param::Text(session),
+            Param::Bytea(payload),
+        ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
     }
@@ -4152,9 +4207,15 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         id: &str,
         owner: &str,
         session: &str,
+        payload: &[u8],
     ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3";
-        let params = [Param::Text(id), Param::Text(owner), Param::Text(session)];
+        static SQL: &str = r"UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4";
+        let params = [
+            Param::Text(id),
+            Param::Text(owner),
+            Param::Text(session),
+            Param::Bytea(payload),
+        ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
     }
@@ -4167,8 +4228,9 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
         cursor: i64,
         next_attempt: Timestamp,
         error: &str,
+        payload: &[u8],
     ) -> Result<(), Error> {
-        static SQL: &str = r#"UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3"#;
+        static SQL: &str = r#"UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$7"#;
         let params = [
             Param::Text(id),
             Param::Text(owner),
@@ -4176,6 +4238,7 @@ FROM mail_push_devices WHERE next_attempt<=now() ORDER BY next_attempt LIMIT 20"
             Param::Int8(cursor),
             Param::TimestampTz(next_attempt.0),
             Param::Text(error),
+            Param::Bytea(payload),
         ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())

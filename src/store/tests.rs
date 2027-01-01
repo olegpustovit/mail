@@ -157,6 +157,14 @@ fn journal_recovery_and_threading() {
             .await?,
             4
         );
+        sql::rule_preview(db, "o", "a", "INBOX", |r| {
+            assert!(!r.data.0.contains("private"))
+        })
+        .await?;
+        sql::rule_page(db, "o", "a", "INBOX", 7, "", |r| {
+            assert!(!r.data.0.contains("private"))
+        })
+        .await?;
         let mut next = email("5");
         next.set("messageId", "<new>");
         next.set("subject", " FW:   Re:   <review>& ");
@@ -436,6 +444,9 @@ fn rule_apply_pages_and_journal_recovery() {
         assert_eq!(sql::rules_for_rename(db, "o", "a", |_| {}).await?, 501);
         let mut job = [Change::put("rule-job", "job", rule("job"))];
         w.commit(db, "a", "imap", "", &mut job).await?;
+        // Restart after journaling the arrival, before inserting its rule job.
+        db.batch("DELETE FROM mail_rule_jobs WHERE id='job'; UPDATE mail_changelog SET committed=false WHERE entity='rule-job'").await?;
+        recover(db, "o").await?;
         assert_eq!(
             sql::rule(db, "job", "o", "a", |r| assert!(
                 r.actions.0.contains("condition_hash")
@@ -553,23 +564,23 @@ fn push_cursor_retries_rebind_revocation_and_keys() {
         let (id, seq) = w.save_device(db, "a", d("session")).await?;
         assert_eq!(seq, 0);
         w.acknowledge(db, "a", "web", "tx").await?;
-        sql::push_unavailable(db, &id, "o", "session").await?;
+        sql::push_unavailable(db, &id, "o", "session", b"cipher").await?;
         assert_eq!(sql::due_devices(db, |_| panic!()).await?, 0);
         assert_eq!(w.save_device(db, "a", d("second")).await?.1, 0);
-        sql::advance_device(db, &id, "o", "second", 1, Timestamp(0), "").await?;
-        sql::drop_device(db, &id, "o", "session").await?;
+        sql::advance_device(db, &id, "o", "second", 1, Timestamp(0), "", b"cipher").await?;
+        sql::drop_device(db, &id, "o", "session", b"cipher").await?;
         assert_eq!(
             sql::devices(db, "o", "a", |r| assert_eq!(r.cursor, 1)).await?,
             1
         );
         w.save_device(db, "other", d("third")).await?;
-        sql::advance_device(db, &id, "o", "second", 15, Timestamp(0), "old").await?;
+        sql::advance_device(db, &id, "o", "second", 15, Timestamp(0), "old", b"cipher").await?;
         assert_eq!(sql::devices(db, "o", "a", |_| panic!()).await?, 0);
         assert_eq!(
             sql::devices(db, "o", "other", |r| assert_eq!(r.cursor, 0)).await?,
             1
         );
-        sql::drop_device(db, &id, "o", "third").await?;
+        sql::drop_device(db, &id, "o", "third", b"cipher").await?;
         assert_eq!(sql::due_devices(db, |_| panic!()).await?, 0);
         Ok(())
     });
@@ -628,6 +639,29 @@ async fn seed_move(db: &mut Pg) -> Result<String> {
     )
     .await?;
     Ok(id)
+}
+
+#[test]
+fn stale_wake_cannot_override_a_reschedule() {
+    run(async |_, db| {
+        let id = seed_move(db).await?;
+        assert_eq!(sql::due_move(db, |_| {}).await?, 1);
+        sql::reschedule(db, &id, "o", "a", None, |_| {}).await?;
+        sql::pause_moves(db, &id, "o").await?;
+        sql::move_paused(db, &id, "o", "a").await?;
+        sql::load_move(db, &id, "o", "a", |r| assert!(r.next_attempt.is_none())).await?;
+        sql::wake(db, &id, "o", "a", "INBOX", false, true).await?;
+        assert_eq!(
+            sql::snoozed_at(db, "o", "a", "INBOX", "2", 7, |_| {}).await?,
+            1
+        );
+        sql::wake(db, &id, "o", "a", "INBOX", false, false).await?;
+        assert_eq!(
+            sql::due_move(db, |r| assert_eq!(r.state, "waking")).await?,
+            1
+        );
+        Ok(())
+    });
 }
 
 #[test]
@@ -765,8 +799,10 @@ fn lost_rename_restarts_rewrites_references_and_guards_cancellation() {
             0
         );
         start(schema.url()).await?;
+        let event_loop = std::thread::current().id();
         writer
-            .finish_rename(db, "a", "op", |rename, payload| {
+            .finish_rename(db, "a", "op", move |rename, payload| {
+                assert_ne!(std::thread::current().id(), event_loop);
                 assert_eq!(payload, b"cipher");
                 assert_eq!(rename.path("ClientsOther"), "ClientsOther");
                 Ok(Some(b"modified".to_vec()))
@@ -855,6 +891,7 @@ fn move_snooze_activity_and_retry_isolation() {
             sql::snoozed_at(db, "o", "a", "INBOX", "2", 7, |_| {}).await?,
             1
         );
+        db.batch("UPDATE mail_messages SET body_cached=true, data=data || '{\"bodyPlain\":\"cached body\"}'::jsonb").await?;
         w.snooze_failed(db, "a", "$terminalmail_m").await?;
         sql::message(db, "o", "a", &key, |r| {
             assert!(r.data.0.contains("RETURN: PAUSED"))
@@ -865,7 +902,21 @@ fn move_snooze_activity_and_retry_isolation() {
             assert!(!r.data.0.contains("snoozeError"))
         })
         .await?;
-        sql::wake(db, &id, "o", "a", "INBOX", true).await?;
+        assert_eq!(
+            sql::changes(db, "o", "a", 2, |r| assert!(
+                !r.data.0.contains("cached body")
+            ))
+            .await?,
+            2
+        );
+        assert_eq!(
+            sql::cached(db, "o", "a", &key, |r| assert!(
+                r.data.0.contains("cached body")
+            ))
+            .await?,
+            1
+        );
+        sql::wake(db, &id, "o", "a", "INBOX", true, false).await?;
         assert_eq!(
             sql::due_move(db, |r| assert!(r.undo && r.state == "waking")).await?,
             1
@@ -880,6 +931,20 @@ fn move_snooze_activity_and_retry_isolation() {
             .await?,
             1
         );
+        Ok(())
+    });
+}
+
+#[test]
+fn failed_journal_insert_does_not_skip_sync_ids() {
+    run(async |schema, db| {
+        let mut w = write("o").await;
+        assert_eq!(w.acknowledge(db, "a", "web", "first").await?, 1);
+        db.batch("ALTER TABLE mail_changelog ADD CHECK (key <> 'reject')")
+            .await?;
+        assert!(w.acknowledge(db, "a", "web", "reject").await.is_err());
+        let mut restarted = schema.connect().await?;
+        assert_eq!(w.acknowledge(&mut restarted, "a", "web", "retry").await?, 2);
         Ok(())
     });
 }

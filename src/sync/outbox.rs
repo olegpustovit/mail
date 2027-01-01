@@ -260,6 +260,17 @@ fn receipt(r: &sql::Outbox<'_>) -> Doc {
     }
     d
 }
+pub(super) async fn source_message(
+    mail: &mut imap::Client<impl mote::client::Wire>,
+    folder: &str,
+    id: &str,
+    validity: u32,
+) -> Result<mime::Message> {
+    if validity == 0 || mail.uid_validity(folder).await? != validity {
+        return Err(Error::Invalid("mailbox generation changed"));
+    }
+    Ok(mail.message(folder, id, validity).await?.1)
+}
 fn outgoing(d: &Doc, from: String) -> Result<smtp::Outgoing> {
     let mut mail = smtp::Outgoing {
         from,
@@ -279,10 +290,13 @@ fn outgoing(d: &Doc, from: String) -> Result<smtp::Outgoing> {
     Ok(mail)
 }
 impl Service {
-    pub async fn schedule(&self, owner: &str, message: Doc) -> Result<Doc> {
-        self.schedule_as(owner, message, "web").await
-    }
-    pub(super) async fn schedule_as(&self, owner: &str, message: Doc, actor: &str) -> Result<Doc> {
+    pub async fn schedule(
+        &self,
+        owner: &str,
+        account: &str,
+        message: Doc,
+        actor: &str,
+    ) -> Result<Doc> {
         let (mut d, send_at) = rt::blocking(move || validate(message)).await??;
         let tx = d.text("transactionId");
         let id = if tx.is_empty() {
@@ -290,11 +304,13 @@ impl Service {
         } else {
             store::outbox_key(owner, &tx)
         };
-        let account = self.account(owner).await?;
         let mut writer = store::write(owner).await;
+        if self.account(owner).await? != account {
+            return Err(Error::AccountChanged);
+        }
         let mut saved = None;
         if writer
-            .receipt(&mut *pg::get().await?, &account, &id, |r| {
+            .receipt(&mut *pg::get().await?, account, &id, |r| {
                 saved = Some(receipt(&r))
             })
             .await?
@@ -320,8 +336,8 @@ impl Service {
         }
         {
             let mut db = pg::get().await?;
-            store::check_rename(&mut db, owner, &account).await?;
-            store::remap_sources(&mut db, owner, &account, &mut d).await?;
+            store::check_rename(&mut db, owner, account).await?;
+            store::remap_sources(&mut db, owner, account, &mut d).await?;
         }
         let key = *self.key();
         let encrypted = rt::blocking(move || {
@@ -335,7 +351,7 @@ impl Service {
         writer
             .queue(
                 &mut *pg::get().await?,
-                &account,
+                account,
                 store::Send {
                     id: &id,
                     actor,
@@ -476,15 +492,14 @@ impl Service {
         let reply = d.text("replyId");
         if !reply.is_empty() {
             let folder = d.text("replyFolder");
-            if conn.mail.uid_validity(&folder).await? != number(&d, "replyValidity")? {
-                return Err(Error::Invalid("reply mailbox changed before delivery"));
-            }
-            let original = conn.mail.get_email(&folder, &reply).await?;
-            mail.thread(&mime::Message {
-                message_id: original.message_id,
-                references: original.references,
-                ..Default::default()
-            });
+            let original = source_message(
+                &mut conn.mail,
+                &folder,
+                &reply,
+                number(&d, "replyValidity")?,
+            )
+            .await?;
+            mail.thread(&original);
         }
         let mut result = conn.send(mail).await;
         if !matches!(result, Ok(()) | Err(Error::Smtp(smtp::Error::SentCopy(_)))) {
@@ -552,7 +567,10 @@ pub(super) mod tests {
             )
             .unwrap();
             let start = now();
-            let receipt = s.schedule("o", send.clone()).await.unwrap();
+            let receipt = s
+                .schedule("o", "me@example.test", send.clone(), "web")
+                .await
+                .unwrap();
             let id = receipt.text("id");
             assert_eq!(id, store::outbox_key("o", "tx"));
             assert!(
@@ -575,7 +593,10 @@ pub(super) mod tests {
             // DATA was accepted; no final status made it to PostgreSQL.
             store::start(schema.url()).await.unwrap();
             assert_eq!(
-                s.schedule("o", send).await.unwrap().text("status"),
+                s.schedule("o", "me@example.test", send, "web")
+                    .await
+                    .unwrap()
+                    .text("status"),
                 "uncertain"
             );
             assert_eq!(sql::due_send(&mut db, |_| panic!()).await?, 0);

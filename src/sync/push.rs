@@ -262,7 +262,14 @@ struct Device {
 }
 impl Device {
     async fn drop_subscription(&self) -> Result<()> {
-        sql::drop_device(&mut *pg::get().await?, &self.id, &self.owner, &self.session).await?;
+        sql::drop_device(
+            &mut *pg::get().await?,
+            &self.id,
+            &self.owner,
+            &self.session,
+            &self.encrypted,
+        )
+        .await?;
         Ok(())
     }
     fn payload(&self, m: &Doc, key: &str, unread: u32, mailbox: &str) -> Result<String> {
@@ -411,6 +418,20 @@ impl Service {
             now().unix_micros() / 1_000_000,
         )?;
         let encrypted = sub.encrypt(plain.as_bytes())?;
+        // The encrypted payload changes on every registration, even in the same session.
+        if sql::current_device(
+            &mut *pg::get().await?,
+            &d.id,
+            &d.owner,
+            &d.session,
+            &d.encrypted,
+            |_| {},
+        )
+        .await?
+            == 0
+        {
+            return Ok(410);
+        }
         Ok(post(
             &sub.endpoint,
             &[
@@ -484,6 +505,7 @@ impl Service {
             cursor,
             next,
             error,
+            &d.encrypted,
         )
         .await?;
         Ok(())
@@ -512,7 +534,14 @@ impl Service {
                 .await
                 .is_err()
             {
-                sql::push_unavailable(&mut *pg::get().await?, &d.id, &d.owner, &d.session).await?;
+                sql::push_unavailable(
+                    &mut *pg::get().await?,
+                    &d.id,
+                    &d.owner,
+                    &d.session,
+                    &d.encrypted,
+                )
+                .await?;
             }
         }
         Ok(())
@@ -707,6 +736,18 @@ mod tests {
             s.save_push_device("o", "session", &registration, "primary")
                 .await
                 .unwrap();
+            // A device removed after the due-device scan must not receive more arrivals.
+            let calls = Cell::new(0);
+            s.push_device(&d, subject, async |_, _, _| {
+                calls.set(calls.get() + 1);
+                Ok(201)
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls.get(), 0);
+            // A late 410 for the previous registration must not delete its replacement.
+            d.drop_subscription().await.unwrap();
+            assert_eq!(s.push_devices("o").await.unwrap().len(), 1);
             crate::db::auth::logout(&mut db, "session").await?;
             s.run_push().await.unwrap();
             assert!(s.push_devices("o").await.unwrap().is_empty());
