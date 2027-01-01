@@ -498,23 +498,23 @@ fn push_cursor_retries_rebind_revocation_and_keys() {
         let (id, seq) = w.save_device(db, "a", d("session")).await?;
         assert_eq!(seq, 0);
         w.acknowledge(db, "a", "web", "tx").await?;
-        sql::push_unavailable(db, &id, "o", "session").await?;
+        sql::push_unavailable(db, &id, "o", "session", b"cipher").await?;
         assert_eq!(sql::due_devices(db, |_| panic!()).await?, 0);
         assert_eq!(w.save_device(db, "a", d("second")).await?.1, 0);
-        sql::advance_device(db, &id, "o", "second", 1, Timestamp(0), "").await?;
-        sql::drop_device(db, &id, "o", "session").await?;
+        sql::advance_device(db, &id, "o", "second", 1, Timestamp(0), "", b"cipher").await?;
+        sql::drop_device(db, &id, "o", "session", b"cipher").await?;
         assert_eq!(
             sql::devices(db, "o", "a", |r| assert_eq!(r.cursor, 1)).await?,
             1
         );
         w.save_device(db, "other", d("third")).await?;
-        sql::advance_device(db, &id, "o", "second", 15, Timestamp(0), "old").await?;
+        sql::advance_device(db, &id, "o", "second", 15, Timestamp(0), "old", b"cipher").await?;
         assert_eq!(sql::devices(db, "o", "a", |_| panic!()).await?, 0);
         assert_eq!(
             sql::devices(db, "o", "other", |r| assert_eq!(r.cursor, 0)).await?,
             1
         );
-        sql::drop_device(db, &id, "o", "third").await?;
+        sql::drop_device(db, &id, "o", "third", b"cipher").await?;
         assert_eq!(sql::due_devices(db, |_| panic!()).await?, 0);
         Ok(())
     });

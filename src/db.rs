@@ -4083,14 +4083,67 @@ AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_
         Ok(())
     }
 
+    pub struct CurrentDevice<'a> {
+        pub id: &'a str,
+    }
+
+    impl<'a> CurrentDevice<'a> {
+        fn read(mut r: Row<'a>) -> io::Result<Self> {
+            Ok(Self {
+                id: super::need(r.text()?, "id")?,
+            })
+        }
+
+        /// Appends this row as a JSON object.
+        pub fn write_json(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(b"{\"id\":");
+            json::str(out, self.id.as_bytes());
+            out.push(b'}');
+        }
+    }
+
+    /// Calls `row` for each row and returns how many there were.
+    pub async fn current_device(
+        db: &mut Pg,
+        id: &str,
+        owner: &str,
+        session: &str,
+        payload: &[u8],
+        mut row: impl FnMut(CurrentDevice<'_>),
+    ) -> Result<u32, Error> {
+        static SQL: &str = r"SELECT id FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4";
+        let params = [
+            Param::Text(id),
+            Param::Text(owner),
+            Param::Text(session),
+            Param::Bytea(payload),
+        ];
+        let mut failed = Ok(());
+        let rows = db
+            .query(SQL, &params, |r| match CurrentDevice::read(r) {
+                Ok(read) => row(read),
+                Err(e) => failed = Err(e),
+            })
+            .await?;
+        failed?;
+        Ok(rows)
+    }
+
     pub async fn drop_device(
         db: &mut Pg,
         id: &str,
         owner: &str,
         session: &str,
+        payload: &[u8],
     ) -> Result<(), Error> {
-        static SQL: &str = r"DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3";
-        let params = [Param::Text(id), Param::Text(owner), Param::Text(session)];
+        static SQL: &str =
+            r"DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4";
+        let params = [
+            Param::Text(id),
+            Param::Text(owner),
+            Param::Text(session),
+            Param::Bytea(payload),
+        ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
     }
@@ -4100,9 +4153,15 @@ AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_
         id: &str,
         owner: &str,
         session: &str,
+        payload: &[u8],
     ) -> Result<(), Error> {
-        static SQL: &str = r"UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3";
-        let params = [Param::Text(id), Param::Text(owner), Param::Text(session)];
+        static SQL: &str = r"UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4";
+        let params = [
+            Param::Text(id),
+            Param::Text(owner),
+            Param::Text(session),
+            Param::Bytea(payload),
+        ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())
     }
@@ -4115,8 +4174,9 @@ AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_
         cursor: i64,
         next_attempt: Timestamp,
         error: &str,
+        payload: &[u8],
     ) -> Result<(), Error> {
-        static SQL: &str = r#"UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3"#;
+        static SQL: &str = r#"UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$7"#;
         let params = [
             Param::Text(id),
             Param::Text(owner),
@@ -4124,6 +4184,7 @@ AND state IN ('snoozed','moved') AND (NOT $6::bool OR (state='snoozed' AND next_
             Param::Int8(cursor),
             Param::TimestampTz(next_attempt.0),
             Param::Text(error),
+            Param::Bytea(payload),
         ];
         db.query(SQL, &params, |_| {}).await?;
         Ok(())

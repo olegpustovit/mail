@@ -413,14 +413,17 @@ SELECT "cursor" AS seq FROM mail_push_devices WHERE id=$1 AND owner=$2 AND accou
 -- name: remove_device(id, owner, account)
 DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND account=$3;
 
--- name: drop_device(id, owner, session)
-DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3;
+-- name: current_device(id, owner, session, payload)
+SELECT id FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4;
 
--- name: push_unavailable(id, owner, session)
-UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3;
+-- name: drop_device(id, owner, session, payload)
+DELETE FROM mail_push_devices WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4;
 
--- name: advance_device(id, owner, session, cursor, next_attempt, error)
-UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3;
+-- name: push_unavailable(id, owner, session, payload)
+UPDATE mail_push_devices SET next_attempt=now()+interval '1 minute',error='Push unavailable; retrying.' WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$4;
+
+-- name: advance_device(id, owner, session, cursor, next_attempt, error, payload)
+UPDATE mail_push_devices SET "cursor"=$4,next_attempt=$5,error=$6 WHERE id=$1 AND owner=$2 AND session=$3 AND payload=$7;
 
 -- name: preferences(owner)
 SELECT '{"theme":"system","signal":false,"density":"default","readingFont":"sans","motion":"system","keyPreset":"gmail","keymap":{},"notifications":"none","quietHours":false,"quietStart":"22:00","quietEnd":"07:30","undoSeconds":10,"remoteContent":"block","allowedSenders":[],"stripTracking":true,"vip":[],"identities":[],"rules":[]}'::jsonb || coalesce((SELECT data FROM mail_preferences WHERE id=$1),'{}') AS "data!";
