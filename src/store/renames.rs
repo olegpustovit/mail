@@ -1,5 +1,6 @@
 use super::{Change, Doc, Error, Pg, Result, Writer, preferences, recover, sql};
 
+#[derive(Clone)]
 pub struct Rename {
     pub from: String,
     pub to: String,
@@ -80,7 +81,7 @@ impl Writer<'_> {
         db: &mut Pg,
         account: &str,
         id: &str,
-        mut rewrite: impl FnMut(&Rename, &[u8]) -> Result<Option<Vec<u8>>>,
+        rewrite: impl Fn(&Rename, &[u8]) -> Result<Option<Vec<u8>>> + Copy + Send + 'static,
     ) -> Result<()> {
         let owner = self.owner;
         let mut op = None;
@@ -140,7 +141,14 @@ impl Writer<'_> {
             })
             .await?;
             let Some((key, payload)) = item else { break };
-            if let Some(next) = rewrite(&rename, &payload)? {
+            let path = rename.clone();
+            let (payload, next) = mote::rt::blocking(move || {
+                let next = rewrite(&path, &payload);
+                (payload, next)
+            })
+            .await
+            .map_err(|_| Error::Invalid("rename rewrite unavailable"))?;
+            if let Some(next) = next? {
                 sql::rewrite_payload(db, &key, owner, account, &payload, &next).await?;
             }
             after = Some(key);

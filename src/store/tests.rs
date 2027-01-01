@@ -733,8 +733,10 @@ fn lost_rename_restarts_rewrites_references_and_guards_cancellation() {
             0
         );
         start(schema.url()).await?;
+        let event_loop = std::thread::current().id();
         writer
-            .finish_rename(db, "a", "op", |rename, payload| {
+            .finish_rename(db, "a", "op", move |rename, payload| {
+                assert_ne!(std::thread::current().id(), event_loop);
                 assert_eq!(payload, b"cipher");
                 assert_eq!(rename.path("ClientsOther"), "ClientsOther");
                 Ok(Some(b"modified".to_vec()))

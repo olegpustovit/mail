@@ -71,13 +71,14 @@ impl Op {
             return Err(Error::Invalid("rename account or state changed"));
         }
         self.reconcile(&mut c.mail).await?;
+        let key = *key;
         store::write(&self.owner)
             .await
             .finish_rename(
                 &mut *pg::get().await?,
                 &self.account,
                 &self.id,
-                |rename, bytes| rewrite(rename, key, bytes),
+                move |rename, bytes| rewrite(rename, &key, bytes),
             )
             .await?;
         Ok(())
@@ -361,7 +362,7 @@ mod tests {
             .await?;
             store::write("o")
                 .await
-                .finish_rename(&mut db, "a", "op", |rename, data| {
+                .finish_rename(&mut db, "a", "op", move |rename, data| {
                     rewrite(rename, &key, data)
                 })
                 .await
