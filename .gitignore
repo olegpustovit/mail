@@ -1,23 +1,5 @@
-# Binaries
-mcp-icloud-email
-mcp-icloud-email-*
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool
-*.out
-
 # Environment variables
 .env
-
-# Go workspace file
-go.work
 
 # IDE specific files
 .vscode/
@@ -40,9 +22,7 @@ docs/design/*
 docs/measurements/*
 !docs/measurements/access-*.json
 __pycache__/
-e2e/test-results/
 
-mail-server
 .env.*
 !.env.example
 .envrc

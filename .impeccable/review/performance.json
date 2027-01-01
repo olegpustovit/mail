@@ -1,41 +1,41 @@
 {
   "messages": 50000,
-  "firstWindowMS": 46,
-  "hydrateMS": 785.8999999761581,
+  "firstWindowMS": 29.699999928474426,
+  "hydrateMS": 425.5,
   "queries": [
     {
       "search": "",
-      "ms": 69.79999995231628,
+      "ms": 49.300000071525574,
       "total": 5000
     },
     {
       "search": "needle",
-      "ms": 58.200000047683716,
+      "ms": 43.39999997615814,
       "total": 5556,
-      "workerMS": 56
+      "workerMS": 43
     },
     {
       "search": "from:sender7",
-      "ms": 64.20000004768372,
+      "ms": 45.699999928474426,
       "total": 3000,
-      "workerMS": 63
+      "workerMS": 45
     },
     {
       "search": "subject:\"Build report\"",
-      "ms": 120,
+      "ms": 99.80000007152557,
       "total": 25000,
-      "workerMS": 119
+      "workerMS": 98
     },
     {
       "search": "needle",
-      "ms": 47.10000002384186,
+      "ms": 40.199999928474426,
       "total": 5556,
-      "workerMS": 46
+      "workerMS": 39
     }
   ],
-  "keyPaintP95MS": 6.799999952316284,
-  "cachedBodyMS": 5.100000023841858,
-  "prefetchedBodyMS": 1.899999976158142,
-  "syncMS": 116.40000009536743,
+  "keyPaintP95MS": 2,
+  "cachedBodyMS": 2.200000047683716,
+  "prefetchedBodyMS": 1,
+  "syncMS": 114.69999992847443,
   "mountedRows": 33
 }

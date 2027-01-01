@@ -4,7 +4,7 @@ database = "postgres://postgres:mail@127.0.0.1:36083/mail_dev"
 # The server's architecture, for `mote build`.
 target = "aarch64"
 
-# Run python3 parity/check.py with a local APP_DATABASE_URL and CREATEDB rights.
+# Run make check with a local APP_DATABASE_URL and CREATEDB rights.
 # Measure the real DB read (16–17 allocations), not the static health response.
 read_path = "/healthz/sync"
 allocs_per_read = 20

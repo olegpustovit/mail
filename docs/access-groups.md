@@ -4,7 +4,7 @@ Mail's integration is locally qualified. Production has not been changed. Provid
 
 ## Configuration and identity
 
-`MAIL_ID_ACCESS_ENABLED` defaults false and accepts only literal `true`/`false`. Enabling requires confidential `MAIL_ID_CLIENT_ID`/`MAIL_ID_CLIENT_SECRET`; public PKCE credentials alone cannot call the central endpoint. The SDK is pinned with checksums to `v0.0.0-20261117021458-a8a6d8068d30`. Access checking is configured before Mail starts any owner monitors, rules, scheduled jobs, push or prefetch loops.
+`MAIL_ID_ACCESS_ENABLED` defaults false and accepts only literal `true`/`false`. Enabling requires confidential `MAIL_ID_CLIENT_ID`/`MAIL_ID_CLIENT_SECRET`; public PKCE credentials alone cannot call the central endpoint. Access checking is configured before Mail starts any owner monitors, rules, scheduled jobs, push or prefetch loops.
 
 A fresh decision precedes signed callback linking. Local verified-email admission (`@olegpustovit.com` or the existing exact owner address) remains in force. `identities` uniquely binds stable subject `_id` to the original mailbox owner email. A later verified email change does not move the mailbox to a different owner. No local-owner bypass exists.
 
@@ -16,7 +16,7 @@ Before cutover, inventory legacy sessions and MCP grants without changing them. 
 
 | Boundary | Enforcement |
 | --- | --- |
-| ID callback | Fresh confidential decision before linking; SDK verifies issuer/signature/audience/nonce/verified email; local admission remains. |
+| ID callback | Fresh confidential decision before linking; Mail verifies issuer/signature/audience/nonce/verified email; local admission remains. |
 | Browser/session controls | Bound-subject checks cover mail, sync, account, client and session APIs. Account connection validation uses a cancelable IMAP setup. Login, logout and health remain available with a blocked cookie. |
 | OAuth | Fresh eligibility before consent/code issuance, code redemption and refresh. Existing client/resource/redirect/PKCE/single-use checks remain. Denied/unavailable refresh does not consume a valid credential. |
 | MCP | Every bearer request validates its bound record, then retains a watched request context. Stateless Streamable HTTP propagates cancellation to the tool dependency and mail work. |
@@ -32,17 +32,15 @@ The helper permits at most 60 seconds of positive caching, measured from request
 
 ## Qualification
 
-`make access-check` passes the full Go race suite with an owned native Postgres process, and `go vet ./...` passes. The web's existing 32 tests and production build pass without a frontend source change. Tests cover stable/foreign/missing bindings, all credential paths, typed 403/503 failures, refresh preservation, callback rejection, blocked-cookie logout, watcher timeout/release, raw IMAP setup cancellation, active command abortion, every job dispatcher, queue fairness, push/prefetch pauses, and actual HTTP socket-write interruption with an unread response.
+`make test` covers stable, foreign and missing bindings, typed 403/503 failures, watcher timeout and release, job pauses, and the production 25-second check interval with its two-second bound (`T_SLOW=1 mote t`). `make parity` signs in through a local provider and covers allow, deny and outage decisions, blocked-cookie logout, OAuth issuance, refresh and revocation.
 
-`make access-rehearsal` uses real Postgres storage and the published SDK with an owned policy endpoint and simulated IMAP/SMTP transports. Four protected workers issue one request per 100 ms while idle owner work, an IDLE monitor, a borrowed raw command and an in-flight send stay open. Removal cancels all within **25,000 ms**; policy unavailability within **24,999 ms**. All **1,955** responses have expected allowed/denied/unavailable status, restoration restarts the monitor, and both interrupted sends retain `uncertain` status. This measurement does not claim real iCloud or actual provider behavior.
+The reports in `measurements/` were taken from the earlier Go server in November 2026.
 
-`make identity-provider-check` separately runs the actual sibling Rust Identity binary and native Mail binary, owned PostgreSQL and Postgres, captured-email verified invitations, a confidential fixture client and explicit reviewed test policy through the protected admin API. It passes signed callbacks, replay rejection, secure bound cookies, local admission despite central allow, actual local OAuth/PKCE issuance, existing browser/MCP denial, a real isolated ID policy-table outage, refresh restoration without prior consumption, and blocked-cookie logout preserving the global ID device. It makes no real mailbox connection. Sanitized reports are in `measurements/access-mail-20261117.json` and `measurements/access-mail-native-20261117.json`.
-
-Tests use a disposable PostgreSQL named by `MAIL_TEST_POSTGRES_URI`, each in a private schema it drops afterwards. The native provider runner requires the sibling Identity debug build and installed e2e dependencies. No test uses production accounts, grants, databases or iCloud delivery.
+Tests use a disposable PostgreSQL named by `APP_DATABASE_URL`. No test uses production accounts, grants, databases or iCloud delivery.
 
 ## Deployment and rollback
 
 See [Deploy](../README.md#deploy) for the current release process. The standalone
-real-iCloud sync parity check in `scripts/check-sync-parity.py` still applies to synchronization changes. Eleven local Python tests previously qualified the legacy deployment guard and rollback using owned SSH/SCP/service fixtures.
+real-iCloud sync parity check in `scripts/check-sync-parity.py` still applies to synchronization changes.
 
 Install a supporting release in the existing mode before any later enforcement cutover. Complete the provider migration/verification and reviewed policy first, reconcile legacy credentials, then change only the intended app's protected flag and verify its full acceptance suite. Do not use flag-off or a pre-enforcement binary as a policy rollback. Restore a reviewed previous policy through a new audited revision while keeping checks enabled. Deployment state and binary backups are local operations records; retain them privately until the release is accepted.

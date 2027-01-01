@@ -14,22 +14,22 @@ Each client grant permits reading, sending, and organizing all of your linked ma
 
 ## Run the hosted server
 
-Requires Go 1.26.11+, Node 22.13+, PostgreSQL, and a Microapps ID app registration (see below). The Microapps ID Go client is a private module: set `GOPRIVATE=github.com/olegpustovit/identity` and authenticated Git access (for example `git config --global url."https://x-access-token:$TOKEN@github.com/".insteadOf https://github.com/`). CI uses the `IDENTITY_READ_TOKEN` secret; Docker builds take `--secret id=github_token,src=<file>`.
+Requires stable Rust, the [mote](https://github.com/olegpustovit/mote) CLI, Bun, PostgreSQL, and a Microapps ID app registration (see below). Linux only, on x86-64 or arm64.
 
 ```sh
 cp .env.example .env
 # Set MAIL_* values; export them into the process environment.
-make server
-./mail-server
+mote build --target "$(uname -m)"
+./dist/mail
 ```
 
-`cmd/mail` reads environment variables directly. The root stdio command also supports `.env` through its existing configuration loader.
+`mail` reads environment variables directly. `mail stdio` also reads `.env`.
 
 | Variable | Purpose |
 | --- | --- |
 | `MAIL_BASE_URL` | Public HTTPS origin, without trailing slash |
 | `MAIL_ADDR` | Listen address; defaults to `127.0.0.1:4290` |
-| `MAIL_POSTGRES_URI` | PostgreSQL URI; application database is `mail` |
+| `MAIL_POSTGRES_URI` | PostgreSQL URI, over loopback or a private network: `sslmode=require` and stricter are refused at startup |
 | `MAIL_ENCRYPTION_KEY` | Base64 encoding of 32 random bytes; generate once with `openssl rand -base64 32` |
 | `MAIL_ID_ISSUER` | Microapps ID issuer; defaults to `https://id.microapps.space` |
 | `MAIL_ID_CLIENT_ID` | Client ID of the Mail app registered in Microapps ID (required) |
@@ -43,12 +43,10 @@ The old `users` collection (password hashes) is no longer read; it is not migrat
 
 Keep the encryption key backed up separately with your database backup. Replacing or losing it makes stored mailbox credentials unreadable. Secrets belong in private service environment files, never in Git.
 
-Docker builds the React assets and hosted Go binary. Publish port 4290 and supply the same `MAIL_*` variables. PostgreSQL is checked at startup.
-
 ## Deploy
 
 Deploys go through the Aquifer MCP server as app `mail`. Build with
-`make release-stage` (Linux arm64, glibc 2.35 or earlier), then follow
+`make release-stage` (one static Linux arm64 file with the UI inside), then follow
 Aquifer's `guide`. Never build on the VM.
 
 - Release folder `.release/`, with executable `mail-server` at its root.
@@ -77,7 +75,7 @@ The original single-user stdio interface remains available:
 ```sh
 export ICLOUD_EMAIL=you@icloud.com
 export ICLOUD_PASSWORD=xxxx-xxxx-xxxx-xxxx
-go run .
+mail stdio
 ```
 
 Use an app-specific password, never your main Apple account password. IMAP uses TLS on port 993; SMTP uses STARTTLS on port 587.
@@ -87,24 +85,15 @@ Sent emails and replies are saved to the account’s Sent mailbox after SMTP acc
 ## Development and checks
 
 ```sh
-cd web && npm ci && npm test && npm run build
-# Install the test browser once, then run isolated browser and 50k-mailbox checks:
-npx playwright install chromium
-npm run test:browser
-npm run test:performance
-cd ..
-go test ./...
-go vet ./...
-# Include Postgres integration tests; each test uses a private schema it drops afterwards. Never point the URI at production:
-MAIL_TEST_POSTGRES_URI=postgres://user:pass@127.0.0.1:5432/mail_test go test -race ./...
-make access-check
-# Actual 25-second cancellation intervals, published SDK, simulated mail/policy transports:
-make access-rehearsal
-# Actual sibling Identity and Mail binaries, owned PostgreSQL, verified sign-in:
-make identity-provider-check
+make test      # generated SQL, format, clippy, unit and PostgreSQL tests
+make parity    # the real binary against local IMAP, SMTP and identity peers
+make check     # both, then the size, memory, allocation and rebuild budgets in mote.toml
+(cd ui && bunx playwright install chromium) && make ui-test
 ```
 
-The official MCP Go SDK owns protocol negotiation, Streamable HTTP and stdio framing, schema validation, and tool dispatch. Tool discovery opens no mailbox connections. Hosted tool calls share each linked mailbox's command connections and mirror with the web client; the standalone stdio command closes its connection after the session.
+`APP_DATABASE_URL` must name a disposable local PostgreSQL with CREATEDB rights, never production. After editing SQL run `mote sql`; after editing `ui/` run `mote ui`. Both outputs (`src/db.rs`, `web/` and `src/ui.rs`) are committed.
+
+mote owns the HTTP server, PostgreSQL access and MCP dispatch. Tool discovery opens no mailbox connections. Hosted tool calls share each linked mailbox's command connections and mirror with the web client; the standalone stdio command closes its connection after the session.
 
 Mail stores no login passwords. Mailbox credentials use AES-256-GCM authenticated encryption bound to the user. Browser sessions and MCP tokens are opaque, stored hashed, checked for expiration, and scoped to the requesting user. Browser writes require a matching Origin. MCP requests require bearer authentication and reject foreign origins. Public authentication routes have bounded rate limits.
 

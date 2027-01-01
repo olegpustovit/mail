@@ -1,59 +1,33 @@
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-LDFLAGS := -ldflags "-s -w -X main.version=$(VERSION)"
-BINARY := mcp-icloud-email
+MOTE ?= mote
+export APP_DATABASE_URL ?= postgres://postgres:mail@127.0.0.1:36083/mail_dev
 
-.PHONY: build web server release-stage test lint clean run vet access-check access-rehearsal identity-provider-check
+.PHONY: dev test parity ui-test check release-stage
 
-build:
-	CGO_ENABLED=0 go build $(LDFLAGS) -o $(BINARY) .
-
-web:
-	cd web && npm ci && npm test && npm run build
-
-server: web
-	CGO_ENABLED=0 go build -o mail-server ./cmd/mail
-
-release-stage: web
-	rm -rf .release
-	mkdir -p .release
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags "-s -w -X main.version=$$(git rev-parse --short HEAD)" -o .release/mail-server ./cmd/mail
-	test -x .release/mail-server
+dev:
+	$(MOTE) dev
 
 test:
-	go test -race ./...
+	$(MOTE) sql --check
+	cargo fmt --check
+	cargo clippy --all-targets -- -D warnings
+	$(MOTE) t
 
-access-check:
-	go test -race ./...
+# Drives the real binary against local IMAP, SMTP and identity peers.
+parity:
+	cargo build --features parity
+	mkdir -p parity/.work
+	python3 parity/run.py target/debug/mail > parity/.work/candidate.jsonl
+	diff -u parity/baseline.jsonl parity/.work/candidate.jsonl
 
-access-rehearsal:
-	MAIL_ACCESS_REHEARSAL=1 go test -race ./internal/components/mailsync -run '^TestAccessActiveWorkRehearsal$$' -count=1 -v
+ui-test:
+	cd ui && bun install --frozen-lockfile && bun run test && bun run build && bun run test:browser && bun run test:performance
 
-# Requires the sibling Identity debug binary and its installed e2e dependencies.
-identity-provider-check:
-	CGO_ENABLED=0 go build -o mail-server ./cmd/mail
-	bash -c "cd ../identity && ID_E2E_SCENARIO=$(CURDIR)/e2e/identity-provider-scenario.mjs node e2e/run.mjs"
+check: test parity
+	python3 parity/check.py
 
-vet:
-	go vet ./...
-
-lint:
-	golangci-lint run ./...
-
-clean:
-	rm -f $(BINARY)
-
-run: build
-	./$(BINARY)
-
-docker:
-	docker build -t $(BINARY):$(VERSION) .
-
-# Install dev tools
-tools:
-	go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest
-	go install golang.org/x/vuln/cmd/govulncheck@latest
-
-vuln:
-	govulncheck ./...
-
-all: vet lint test build
+release-stage:
+	$(MOTE) ui
+	MAIL_VERSION=$$(git rev-parse --short HEAD) $(MOTE) build --shipping
+	rm -rf .release
+	mkdir .release
+	cp dist/mail .release/mail-server

@@ -12,11 +12,12 @@ permissions:
 
 jobs:
   test:
-    name: Test
     runs-on: ubuntu-latest
+    env:
+      APP_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:55432/postgres
     services:
       postgres:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -28,86 +29,10 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.11'
-
-      - name: Allow the private Microapps ID module
-        env:
-          IDENTITY_READ_TOKEN: ${{ secrets.IDENTITY_READ_TOKEN }}
-        run: |
-          echo "GOPRIVATE=github.com/olegpustovit/identity" >> "$GITHUB_ENV"
-          git config --global url."https://x-access-token:${IDENTITY_READ_TOKEN}@github.com/".insteadOf "https://github.com/"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Build and test React UI
-        run: cd web && npm ci && npm test && npm run build
-
-      - name: Install browser
-        run: cd web && npx playwright install --with-deps chromium
-
-      - name: Verify browser workflows and large mailbox budgets
-        run: cd web && npm run test:browser && npm run test:performance
-
-      - name: Build hosted server
-        run: go build ./cmd/mail
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Test with race detector
-        env:
-          MAIL_TEST_POSTGRES_URI: postgres://postgres:postgres@127.0.0.1:55432/postgres
-        run: go test -race -v ./...
-
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.11'
-
-      - name: Allow the private Microapps ID module
-        env:
-          IDENTITY_READ_TOKEN: ${{ secrets.IDENTITY_READ_TOKEN }}
-        run: |
-          echo "GOPRIVATE=github.com/olegpustovit/identity" >> "$GITHUB_ENV"
-          git config --global url."https://x-access-token:${IDENTITY_READ_TOKEN}@github.com/".insteadOf "https://github.com/"
-
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v8
-
-  vuln:
-    name: Vulnerability Scan
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.11'
-
-      - name: Allow the private Microapps ID module
-        env:
-          IDENTITY_READ_TOKEN: ${{ secrets.IDENTITY_READ_TOKEN }}
-        run: |
-          echo "GOPRIVATE=github.com/olegpustovit/identity" >> "$GITHUB_ENV"
-          git config --global url."https://x-access-token:${IDENTITY_READ_TOKEN}@github.com/".insteadOf "https://github.com/"
-
-      - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
-
-      - name: Run govulncheck
-        run: govulncheck ./...
+      - uses: oven-sh/setup-bun@v2
+      - run: cd ui && bun install --frozen-lockfile && bunx playwright install --with-deps chromium
+      - run: make ui-test
+      - run: rustup update stable && rustup default stable
+      - name: Install the mote CLI at the revision Cargo.toml pins
+        run: cargo install --locked --git https://github.com/olegpustovit/mote --rev "$(grep -m1 -o 'rev = "[0-9a-f]*' Cargo.toml | cut -d'"' -f2)" mote-cli
+      - run: make test parity

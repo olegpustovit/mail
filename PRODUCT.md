@@ -1,6 +1,6 @@
 # Terminal Mail
 
-An invite-only iCloud Mail web client and OAuth MCP server, served by the same Go binary at mail.microapps.space. Humans and agents access the user's connected mailbox using the existing encrypted app-specific credentials.
+An invite-only iCloud Mail web client and OAuth MCP server, served by the same binary at mail.microapps.space. Humans and agents access the user's connected mailbox using the existing encrypted app-specific credentials.
 
 The approved product and visual specification is https://artifacts.microapps.space/a/mx4gywdnv23g (version 3), preserved in docs/design/web-client.html. PROPOSAL.md supplies implementation context. The requested outcome includes every specified screen and interaction, deployment, and verification; a styled settings screen or a simulated mailbox does not satisfy it.
 

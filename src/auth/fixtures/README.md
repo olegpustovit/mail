@@ -1,6 +1,6 @@
 Local synthetic compatibility data, never production keys or mailboxes.
 
-- schema.sql: exact raw ddl constant from internal/components/auth/service.go.
+- schema.sql: exact raw ddl constant of the Go server (950d93c).
 - rows.sql: pg_dump --data-only --column-inserts of a fresh schema written by
   Go Service.New (32 zero key bytes), LinkIdentity, SaveAccount, SaveMailbox
   and Put. Schema qualifiers stripped, embedded newline in scope preserved.

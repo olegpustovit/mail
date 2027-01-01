@@ -334,10 +334,12 @@ dependencies = [
 [[package]]
 name = "mote"
 version = "0.6.3"
+source = "git+https://github.com/olegpustovit/mote?rev=5608d4ecb50a66b522d65e76c29f9f1a3657ca9e#5608d4ecb50a66b522d65e76c29f9f1a3657ca9e"
 
 [[package]]
 name = "mote-mcp"
 version = "0.6.3"
+source = "git+https://github.com/olegpustovit/mote?rev=5608d4ecb50a66b522d65e76c29f9f1a3657ca9e#5608d4ecb50a66b522d65e76c29f9f1a3657ca9e"
 dependencies = [
  "mote",
 ]
@@ -345,6 +347,7 @@ dependencies = [
 [[package]]
 name = "mote-pg"
 version = "0.6.3"
+source = "git+https://github.com/olegpustovit/mote?rev=5608d4ecb50a66b522d65e76c29f9f1a3657ca9e#5608d4ecb50a66b522d65e76c29f9f1a3657ca9e"
 dependencies = [
  "mote",
 ]
@@ -352,6 +355,7 @@ dependencies = [
 [[package]]
 name = "mote-tls"
 version = "0.6.3"
+source = "git+https://github.com/olegpustovit/mote?rev=5608d4ecb50a66b522d65e76c29f9f1a3657ca9e#5608d4ecb50a66b522d65e76c29f9f1a3657ca9e"
 dependencies = [
  "mote",
  "ring",

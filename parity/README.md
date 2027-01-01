@@ -17,7 +17,7 @@ for untrusted binaries. Do not run with Python assertions disabled.
 	x=target/debug/mail
 	mkdir -p parity/.work
 	python3 parity/run.py "$x" > parity/.work/candidate.jsonl &&
-	  diff -u parity/go.jsonl parity/.work/candidate.jsonl
+	  diff -u parity/baseline.jsonl parity/.work/candidate.jsonl
 	python3 parity/run.py "$x" --cutover /absolute/path/to/go-host
 	python3 parity/run.py "$x" --probe
 
@@ -46,30 +46,12 @@ HTTP. The fake issuer serves discovery, authorization, a one-use PKCE exchange,
 RS256 ID tokens, JWKS and allow/deny/outage access checks. Stdio gets ICLOUD_EMAIL
 and ICLOUD_PASSWORD. All mail addresses and deliveries are local fixtures.
 
-## Rebuild and verify the reference
+## Where the baseline came from
 
-Use the old Go checkout at 950d93c with this parity/ directory, the checked-in
-web/dist, Podman, docker.io/library/golang:1.26 and the pinned private idclient-go
-module already in $HOME/go/pkg/mod/cache/download. Public modules missing from the
-cache are fetched through proxy.golang.org and checked against go.sum. The script
-creates an ignored go build -overlay mapping for imap/client.go and smtp/client.go:
-the only changes are importing os and replacing net.JoinHostPort(host, …Port)
-with the corresponding MAIL_TEST_*_ADDR lookup. Neither host verification nor any
-production file is modified. Keep the two ignored binaries for post-Go comparisons.
-
-	parity/build-go.sh
-	for run in 1 2; do
-	  python3 parity/run.py parity/.work/go-host --stdio parity/.work/go-stdio > "parity/.work/go-$run.jsonl" || exit 1
-	done
-	cmp parity/.work/go-1.jsonl parity/.work/go-2.jsonl && cmp parity/go.jsonl parity/.work/go-1.jsonl
-	sha256sum parity/.work/go-?.jsonl
-	python3 parity/run.py parity/.work/go-host --cutover parity/.work/go-host
-	python3 parity/run.py parity/.work/go-host --probe
-
-The unmodified Go race suite against PostgreSQL, including TestAccessActiveWorkRehearsal,
-ran first (go-tests.txt). Three independent captures of go.jsonl had 214 records,
-174454 bytes and SHA-256 e6e970e06bcc2104cd18c20a0f667cb43d24ef56ef04a49802c342f0dfdc07fd.
-Only one copy is tracked. The Go → Go → Go cutover control also passed.
+baseline.jsonl holds 214 records captured from the Go server at 950d93c, which this
+binary replaced, and every later change to it must be intended. Three Go captures were
+identical. To compare with Go again, check out that commit's parity/ history for the
+build script.
 
 ## What the comparison covers
 
@@ -100,7 +82,7 @@ Only one copy is tracked. The Go → Go → Go cutover control also passed.
   both sessions, the rotated credentials and grant, load preferences, and cancel the
   candidate's queued message. Checks use assertions, not a diff of worker timing.
   Allow about ten seconds for the normal rule retry.
-* go-probe.json is a single local run, not a threshold. --probe samples smaps_rollup
+* --probe is a single local measurement, not a threshold. It samples smaps_rollup
   one second after readiness, after syncing both accounts and after sequential requests;
   peak RSS is VmHWM. Each route gets 5 warmups and 100 measured new loopback TCP
   connections, timed through response body read with nearest-rank p50/p95/p99 in µs.
