@@ -152,6 +152,27 @@ fn production_routes_and_browser_binding() {
                 .await
                 .unwrap()
         });
+        // A declared length over Go's 16 KiB cap needs no upload or 100 Continue.
+        for (path, reason) in [
+            ("/oauth/register", "invalid_client_metadata"),
+            ("/oauth/token", "invalid_request"),
+        ] {
+            let sock = rt::Io::connect(addr).await.unwrap();
+            let head = format!(
+                "POST {path} HTTP/1.1\r\nHost: mail.example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 16385\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+            );
+            sock.write(head.as_bytes(), b"").await.unwrap();
+            let mut data = Vec::new();
+            while sock.read(&mut data, 1).await.unwrap() != 0 {
+                assert!(
+                    !data.starts_with(b"HTTP/1.1 100"),
+                    "unexpected 100 Continue on {path}"
+                );
+            }
+            let res = String::from_utf8(data).unwrap();
+            assert!(res.starts_with("HTTP/1.1 400") && res.contains(reason));
+            assert!(res.contains("Access-Control-Allow-Origin: *"));
+        }
         for (path, status) in [
             ("/", 200),
             ("/healthz", 200),

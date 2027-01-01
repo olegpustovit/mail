@@ -72,6 +72,37 @@ pub(crate) fn decode(s: &str, plus: bool) -> Option<String> {
     }
     String::from_utf8(result).ok()
 }
+// Collect only at the decoder, after route checks and before taking any edit lock.
+pub(super) async fn read_input<T>(
+    r: &Req<'_>,
+    c: &mut Ctx,
+    reason: &str,
+    decode: impl FnOnce(&Req<'_>) -> Result<T, &'static str>,
+) -> Result<T, Reply> {
+    const MAX_INPUT: usize = 16 << 10;
+    let parsed = if c.upload.is_empty() {
+        if r.body.len() > MAX_INPUT {
+            return Err(fail(c, 400, reason));
+        }
+        decode(r)
+    } else {
+        let body = rt::timeout(Duration::from_secs(30), c.upload.collect(MAX_INPUT))
+            .await
+            .and_then(|v| v)
+            .map_err(|e| match mote::upload::status(&e) {
+                400 | 413 => fail(c, 400, reason),
+                status => reply(status, ""),
+            })?;
+        decode(&r.with_body(&body))
+    };
+    parsed.map_err(|msg| fail(c, 400, msg))
+}
+pub(super) async fn read_form(r: &Req<'_>, c: &mut Ctx) -> Result<Params, Reply> {
+    read_input(r, c, "invalid_request", |r| {
+        Params::form(r).ok_or("invalid_request")
+    })
+    .await
+}
 #[derive(Default)]
 pub(crate) struct Params(BTreeMap<String, Vec<String>>);
 impl Params {
@@ -99,9 +130,6 @@ impl Params {
             .trim();
         if !ty.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
             return Some(Self::default());
-        }
-        if r.body.len() > 16384 {
-            return None;
         }
         Self::parse(std::str::from_utf8(r.body).ok()?, true)
     }
