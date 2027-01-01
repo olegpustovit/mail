@@ -276,6 +276,17 @@ impl Client {
     }
 
     pub async fn send(&self, mail: Outgoing, save: Option<SaveSent>) -> Result<(), Error> {
+        #[cfg(all(feature = "parity", debug_assertions))]
+        if let Some(test) = crate::config::test_mail() {
+            return self
+                .send_with(
+                    mail,
+                    save,
+                    async |_, _| rt::Io::connect(test.smtp).await,
+                    async |io, host| Tls::over_test_ca(io, host, &test.ca).await,
+                )
+                .await;
+        }
         self.send_with(mail, save, client::dial, Tls::over).await
     }
 

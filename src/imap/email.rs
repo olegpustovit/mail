@@ -80,7 +80,7 @@ fn strings(out: &mut Vec<u8>, list: &[String]) {
 }
 impl Email {
     // Only metadata is accumulated across network batches, never message bodies.
-    pub(super) fn metadata_bytes(&self) -> usize {
+    pub(crate) fn metadata_bytes(&self) -> usize {
         let fields = [
             &self.id,
             &self.from,
