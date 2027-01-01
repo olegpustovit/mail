@@ -57,7 +57,7 @@ pub(super) fn escape(s: &str) -> String {
     }
     out
 }
-pub(super) fn decode(s: &str, plus: bool) -> Option<String> {
+pub(crate) fn decode(s: &str, plus: bool) -> Option<String> {
     let mut bytes = s.bytes();
     let mut result = Vec::with_capacity(s.len());
     while let Some(b) = bytes.next() {
@@ -73,7 +73,7 @@ pub(super) fn decode(s: &str, plus: bool) -> Option<String> {
     String::from_utf8(result).ok()
 }
 #[derive(Default)]
-pub(super) struct Params(BTreeMap<String, Vec<String>>);
+pub(crate) struct Params(BTreeMap<String, Vec<String>>);
 impl Params {
     pub fn parse(query: &str, strict: bool) -> Option<Self> {
         let mut p = Self::default();
@@ -173,7 +173,7 @@ impl<'a> Object<'a> {
         Some(items)
     }
 }
-pub(super) fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     let mut out = Vec::new();
     json::str(&mut out, s.as_bytes());
     String::from_utf8(out)
@@ -207,7 +207,7 @@ pub(super) fn clear_browser(c: &mut Ctx) {
     set_cookie(c, SESSION_COOKIE, "", 0);
     c.header("Clear-Site-Data", "\"storage\"")
 }
-pub(super) fn reply(status: u16, ctype: &'static str) -> Reply {
+pub(crate) fn reply(status: u16, ctype: &'static str) -> Reply {
     Reply {
         status,
         ctype,
@@ -232,7 +232,7 @@ pub(super) fn access_failure(c: &mut Ctx, e: Error) -> Reply {
         _ => fail(c, 401, "login_required"),
     }
 }
-pub(super) fn plain(c: &mut Ctx, status: u16, msg: &str) -> Reply {
+pub(crate) fn plain(c: &mut Ctx, status: u16, msg: &str) -> Reply {
     c.header("X-Content-Type-Options", "nosniff");
     let _ = writeln!(c.out, "{msg}");
     reply(status, "text/plain; charset=utf-8")
