@@ -272,7 +272,10 @@ pub(super) async fn write(
         }
         "mark_read" => {
             let read = args.raw("read") != Some("false");
-            command!(&mut m, mark_read(&source, &id, read)).map_err(|e| failed("mark email", e))?;
+            let v = command!(&mut m, stored_validity(&source, &id))
+                .map_err(|e| failed("mark email", e))?;
+            command!(&mut m, mark_read(&source, &id, v, read))
+                .map_err(|e| failed("mark email", e))?;
             format!(
                 "Email marked as {} successfully",
                 if read { "read" } else { "unread" }
@@ -281,14 +284,19 @@ pub(super) async fn write(
         "move_email" => {
             let from = folder(&args, "from_folder");
             let to = args.text("to_folder");
-            command!(&mut m, move_email(&from, &to, &id)).map_err(|e| failed("move email", e))?;
+            let v = command!(&mut m, stored_validity(&from, &id))
+                .map_err(|e| failed("move email", e))?;
+            command!(&mut m, move_email(&from, &to, &id, v))
+                .map_err(|e| failed("move email", e))?;
             out.set("from_folder", &from);
             out.set("to_folder", &to);
             format!("Email moved from '{from}' to '{to}' successfully")
         }
         "delete_email" => {
             let permanent = args.raw("permanent") == Some("true");
-            command!(&mut m, delete_email(&source, &id, permanent))
+            let v = command!(&mut m, stored_validity(&source, &id))
+                .map_err(|e| failed("delete email", e))?;
+            command!(&mut m, delete_email(&source, &id, v, permanent))
                 .map_err(|e| failed("delete email", e))?;
             format!(
                 "Email {} successfully",
@@ -302,7 +310,9 @@ pub(super) async fn write(
         "flag_email" => {
             let kind = args.text("flag");
             let color = args.text("color");
-            command!(&mut m, flag_email(&source, &id, &kind, &color))
+            let v = command!(&mut m, stored_validity(&source, &id))
+                .map_err(|e| failed("flag email", e))?;
+            command!(&mut m, flag_email(&source, &id, v, &kind, &color))
                 .map_err(|e| failed("flag email", e))?;
             out.set("flag", &kind);
             if !color.is_empty() {

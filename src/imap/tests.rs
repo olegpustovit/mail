@@ -672,7 +672,7 @@ fn flags_uids_and_targeted_deletion() {
             .enumerate()
         {
             let mut c = command(&format!("{SELECT}A2 OK\r\nA3 OK\r\nA4 OK\r\n"), "").await?;
-            c.flag_email("INBOX", "1", "follow-up", color).await?;
+            c.flag_email("INBOX", "1", 42, "follow-up", color).await?;
             let log = wire(&c);
             let flags = log
                 .split("+FLAGS.SILENT (")
@@ -692,18 +692,18 @@ fn flags_uids_and_targeted_deletion() {
         )
         .await?;
         assert!(
-            c.flag_email("INBOX", "2", "follow-up", "teal")
+            c.flag_email("INBOX", "2", 42, "follow-up", "teal")
                 .await
                 .is_err()
         );
-        c.mark_read("INBOX", "7", false).await?;
-        c.delete_email("INBOX", "7", true).await?;
+        c.mark_read("INBOX", "7", 42, false).await?;
+        c.delete_email("INBOX", "7", 42, true).await?;
         assert!(wire(&c).contains("UID STORE 7 -FLAGS.SILENT (\\Seen)"));
         assert!(
             wire(&c).ends_with("A5 UID STORE 7 +FLAGS.SILENT (\\Deleted)\r\nA6 UID EXPUNGE 7\r\n")
         );
         let mut c = command(&format!("{SELECT}A2 OK\r\n"), "").await?;
-        assert!(c.delete_email("INBOX", "7", true).await.is_err());
+        assert!(c.delete_email("INBOX", "7", 42, true).await.is_err());
         assert!(!wire(&c).contains("STORE"));
         Ok(())
     })
@@ -1045,7 +1045,7 @@ fn rev2_rejected_idle_unsolicited_fetch_and_esearch() {
         let result = c.fetch("INBOX", &[2], 0, true).await?;
         assert_eq!(result[0].flags, [r"\Seen", "$Forwarded", "custom"]);
         assert!(c.pop_event().unwrap().has_uid(200));
-        assert!(c.mark_read("INBOX", "1", true).await.is_err());
+        assert!(c.mark_read("INBOX", "1", 42, true).await.is_err());
         assert!(!wire(&c).contains("STORE"));
         Ok(())
     })

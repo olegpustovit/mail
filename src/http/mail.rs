@@ -376,11 +376,15 @@ impl Mail<'_> {
             validity(&m, folder, loc.validity).await?
         }
         let result = match op {
-            "read" => m.mark_read(folder, id, d.raw("read") == Some("true")).await,
+            "read" => {
+                m.mark_read(folder, id, loc.validity, d.raw("read") == Some("true"))
+                    .await
+            }
             "flag" => {
                 m.flag_email(
                     folder,
                     id,
+                    loc.validity,
                     if color.is_empty() {
                         "none"
                     } else {
@@ -403,7 +407,7 @@ impl Mail<'_> {
             "undoMove" => m.undo_move(&original).await,
             "renameFolder" => m.rename_folder(folder, &target).await,
             "delete" => {
-                m.delete_email(folder, id, d.raw("permanent") == Some("true"))
+                m.delete_email(folder, id, loc.validity, d.raw("permanent") == Some("true"))
                     .await
             }
             "createFolder" => m.create_folder(folder, "").await,

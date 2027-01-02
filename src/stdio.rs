@@ -16,6 +16,8 @@ struct Session {
     password: String,
     sender: smtp::Client,
     idle: RefCell<Option<imap::Client>>,
+    /// UIDVALIDITY of each (folder, UID) this session returned; writes are checked against it.
+    seen: RefCell<HashMap<(String, String), u32>>,
 }
 thread_local! {static SESSION:RefCell<Option<Rc<Session>>>=const{RefCell::new(None)};}
 fn session() -> Result<Rc<Session>, String> {
@@ -103,7 +105,37 @@ impl Mailbox {
         filters: &imap::EmailFilters,
     ) -> imap::Result<(Vec<imap::Email>, usize)> {
         let folders = self.search_folders(folder).await?;
-        self.search_folder_page(&folders, query, filters).await
+        let found = self.search_folder_page(&folders, query, filters).await?;
+        found.0.iter().for_each(|e| self.remember(e));
+        Ok(found)
+    }
+    fn remember(&self, e: &imap::Email) {
+        let mut seen = self.session.seen.borrow_mut();
+        if seen.len() >= 100_000 {
+            seen.clear()
+        }
+        seen.insert((e.folder.clone(), e.id.clone()), e.uid_validity);
+    }
+    pub async fn get_email(&mut self, folder: &str, id: &str) -> imap::Result<imap::Email> {
+        let e = self.deref_mut().get_email(folder, id).await?;
+        self.remember(&imap::Email {
+            folder: folder.into(),
+            id: id.into(),
+            uid_validity: e.uid_validity,
+            ..Default::default()
+        });
+        Ok(e)
+    }
+    /// A UID this session never returned has no known generation and is refused.
+    pub async fn stored_validity(&mut self, folder: &str, id: &str) -> imap::Result<u32> {
+        let key = (folder.to_owned(), id.to_owned());
+        self.session
+            .seen
+            .borrow()
+            .get(&key)
+            .copied()
+            .filter(|&v| v != 0)
+            .ok_or(imap::Error::LocationChanged)
     }
     pub async fn count_emails(
         &mut self,
@@ -216,6 +248,7 @@ pub fn run() -> io::Result<()> {
             password,
             sender,
             idle: RefCell::new(None),
+            seen: RefCell::default(),
         });
         let status = serve(session).await;
         SESSION.with(|s| s.take());

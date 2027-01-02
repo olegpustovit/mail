@@ -531,10 +531,17 @@ impl Service {
         if !draft.is_empty() {
             let folder = d.text("draftFolder");
             let cleanup: Result<()> = async {
-                if conn.mail.uid_validity(&folder).await? != number(&d, "draftValidity")? {
-                    return Err(Error::Invalid("draft mailbox changed; saved copy retained"));
+                let validity = number(&d, "draftValidity")?;
+                match conn
+                    .mail
+                    .delete_email(&folder, &draft, validity, true)
+                    .await
+                {
+                    Err(imap::Error::LocationChanged) => {
+                        return Err(Error::Invalid("draft mailbox changed; saved copy retained"));
+                    }
+                    r => r?,
                 }
-                conn.mail.delete_email(&folder, &draft, true).await?;
                 Ok(())
             }
             .await;

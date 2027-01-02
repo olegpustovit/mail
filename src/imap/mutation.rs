@@ -97,16 +97,42 @@ fn sent_folder(rows: &[FolderInfo]) -> Result<&str> {
     Err(Error::Invalid("sent mailbox not found".into()))
 }
 impl<W: Wire> Client<W> {
-    async fn store(&mut self, uid: u32, add: bool, flags: &str) -> Result<()> {
+    /// UIDs are only valid with their UIDVALIDITY. Every command that changes messages by UID
+    /// goes through here: it runs only while this connection holds `folder` selected with the
+    /// expected generation, as reported by its own SELECT or an untagged UIDVALIDITY since.
+    fn held(&self, folder: &str, validity: u32) -> Result<()> {
+        let s = &self.selected;
+        if validity == 0 || s.name != folder || s.uid_validity != validity {
+            return Err(Error::LocationChanged);
+        }
+        Ok(())
+    }
+    async fn uid_write(&mut self, at: (&str, u32), cmd: &str) -> Result<Row> {
+        self.held(at.0, at.1)?;
+        let reply = self.command(cmd).await?;
+        // A renumbering announced during the command leaves its effect unknown.
+        self.held(at.0, at.1)?;
+        Ok(reply)
+    }
+    async fn store(&mut self, at: (&str, u32), uid: u32, add: bool, flags: &str) -> Result<()> {
         let op = if add { '+' } else { '-' };
-        self.command(&format!("UID STORE {uid} {op}FLAGS.SILENT ({flags})"))
+        self.uid_write(at, &format!("UID STORE {uid} {op}FLAGS.SILENT ({flags})"))
             .await
             .map(|_| ())
     }
-    pub async fn mark_read(&mut self, folder: &str, id: &str, read: bool) -> Result<()> {
+    async fn select_at(&mut self, folder: &str, validity: u32) -> Result<()> {
+        require_validity(&self.select_for_mail(folder).await?, validity)
+    }
+    pub async fn mark_read(
+        &mut self,
+        folder: &str,
+        id: &str,
+        validity: u32,
+        read: bool,
+    ) -> Result<()> {
         let uid = parse_uid(id)?;
-        self.select_for_mail(folder).await?;
-        self.store(uid, read, r"\Seen")
+        self.select_at(folder, validity).await?;
+        self.store((folder, validity), uid, read, r"\Seen")
             .await
             .map_err(|e| e.context("failed to mark email"))
     }
@@ -114,37 +140,38 @@ impl<W: Wire> Client<W> {
         &mut self,
         folder: &str,
         id: &str,
+        validity: u32,
         kind: &str,
         color: &str,
     ) -> Result<()> {
         let flags = keywords(kind, color)?;
         let uid = parse_uid(id)?;
-        self.select(folder)
-            .await
-            .map_err(|e| e.context("select flag folder"))?;
+        self.select_at(folder, validity).await?;
+        let at = (folder, validity);
         let clear = if flags.is_empty() {
             format!(r"{CLEAR} \Flagged")
         } else {
             CLEAR.into()
         };
-        self.store(uid, false, &clear)
+        self.store(at, uid, false, &clear)
             .await
             .map_err(|e| e.context("clear previous flag color"))?;
         if !flags.is_empty() {
-            self.store(uid, true, &flags)
+            self.store(at, uid, true, &flags)
                 .await
                 .map_err(|e| e.context("set flags"))?;
         }
         Ok(())
     }
-    async fn expunge(&mut self, uid: u32) -> Result<()> {
+    /// Only UID EXPUNGE (RFC 4315) is used, so messages another client marked \Deleted stay.
+    async fn expunge(&mut self, at: (&str, u32), uid: u32) -> Result<()> {
         if !self.supports("UIDPLUS") {
             return Err(Error::Invalid(
                 "server does not support safe permanent deletion (UIDPLUS required)".into(),
             ));
         }
-        self.store(uid, true, r"\Deleted").await?;
-        self.command(&format!("UID EXPUNGE {uid}"))
+        self.store(at, uid, true, r"\Deleted").await?;
+        self.uid_write(at, &format!("UID EXPUNGE {uid}"))
             .await
             .map(|_| ())
     }
@@ -157,11 +184,17 @@ impl<W: Wire> Client<W> {
             .map(|f| f.name)
             .ok_or_else(|| Error::Invalid(format!("Gmail mailbox with attribute {attr} not found")))
     }
-    pub async fn delete_email(&mut self, folder: &str, id: &str, permanent: bool) -> Result<()> {
+    pub async fn delete_email(
+        &mut self,
+        folder: &str,
+        id: &str,
+        validity: u32,
+        permanent: bool,
+    ) -> Result<()> {
         let uid = parse_uid(id)?;
         if permanent {
-            self.select_for_mail(folder).await?;
-            return self.expunge(uid).await;
+            self.select_at(folder, validity).await?;
+            return self.expunge((folder, validity), uid).await;
         }
         let trash = if self.provider == Provider::Gmail {
             self.special_use(r"\Trash").await?
@@ -175,10 +208,15 @@ impl<W: Wire> Client<W> {
         } else {
             "Trash".into()
         };
-        self.move_email(folder, &trash, id).await
+        self.move_email(folder, &trash, id, validity).await
     }
-    pub async fn move_email(&mut self, from: &str, to: &str, id: &str) -> Result<()> {
-        let validity = self.select_for_mail(from).await?.uid_validity;
+    pub async fn move_email(
+        &mut self,
+        from: &str,
+        to: &str,
+        id: &str,
+        validity: u32,
+    ) -> Result<()> {
         let key = format!("$TerminalMail_{}", mime::uuid()?);
         let dest = self
             .relocate(
@@ -244,7 +282,7 @@ impl<W: Wire> Client<W> {
         if !self.supports("UIDPLUS") {
             return Err(Error::MarkerUnsupported);
         }
-        self.expunge(uid).await
+        self.expunge((&from.folder, from.validity), uid).await
     }
     /// A retry must reuse the persisted marker. The destination is checked before any COPY.
     pub async fn relocate(&mut self, from: &Location, to: &str, marker: &str) -> Result<Location> {
@@ -273,7 +311,7 @@ impl<W: Wire> Client<W> {
             return Err(Error::LocationChanged);
         }
         if marked {
-            self.store(uid, true, &key)
+            self.store((&from.folder, from.validity), uid, true, &key)
                 .await
                 .map_err(|e| e.context("mark relocation"))?;
             marked = self.marker_uid(Some(uid), &key).await? == Some(uid);
@@ -287,7 +325,10 @@ impl<W: Wire> Client<W> {
         let moving = can_move && marked;
         let verb = if moving { "MOVE" } else { "COPY" };
         let reply = self
-            .command(&format!("UID {verb} {uid} {}", mailbox(to)?))
+            .uid_write(
+                (&from.folder, from.validity),
+                &format!("UID {verb} {uid} {}", mailbox(to)?),
+            )
             .await
             .map_err(|e| {
                 e.context("relocate message (destination will be checked before retry)")
@@ -311,7 +352,7 @@ impl<W: Wire> Client<W> {
             let id = parse_uid(dst.text())?;
             let validity = validity.number()?;
             require_validity(&self.select(to).await?, validity)?;
-            if let Err(e) = self.store(id, true, &key).await
+            if let Err(e) = self.store((to, validity), id, true, &key).await
                 && !matches!(e, Error::Server(_))
             {
                 return Err(e);
@@ -331,7 +372,8 @@ impl<W: Wire> Client<W> {
         let key = marker_key(marker)?;
         let uid = parse_uid(&location.id)?;
         require_validity(&self.select(&location.folder).await?, location.validity)?;
-        self.store(uid, false, &key).await
+        self.store((&location.folder, location.validity), uid, false, &key)
+            .await
     }
     async fn append(&mut self, folder: &str, flag: &str, raw: &[u8]) -> Result<()> {
         if raw.len() > MAX_MESSAGE {
@@ -474,12 +516,12 @@ impl<W: Wire> Client<W> {
         if let Some(old) = previous
             && old != uid
         {
-            let result =
-                if opts.replace_validity != 0 && current.uid_validity != opts.replace_validity {
-                    Err(Error::LocationChanged)
-                } else {
-                    self.expunge(old).await
-                };
+            // Without the generation the old UID may name another message: keep it.
+            let result = if current.uid_validity != opts.replace_validity {
+                Err(Error::LocationChanged)
+            } else {
+                self.expunge((&drafts, opts.replace_validity), old).await
+            };
             if let Err(source) = result {
                 return Err(Error::DraftSaved {
                     id: uid.to_string(),

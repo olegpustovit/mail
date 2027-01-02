@@ -70,6 +70,14 @@ impl<W: Wire> Client<W> {
         self.events.pop_front()
     }
     pub(super) fn unsolicited(&mut self, row: &Row, command: &str) -> Result<()> {
+        // A new generation announced while selected invalidates every UID read before it.
+        if row.kind == "OK"
+            && !matches!(command, "SELECT" | "EXAMINE")
+            && let [key, value, ..] = row.data.as_slice()
+            && key.is("UIDVALIDITY")
+        {
+            self.selected.uid_validity = value.number().unwrap_or(0);
+        }
         if self.mode != Mode::Sync {
             return Ok(());
         }

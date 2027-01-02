@@ -379,20 +379,11 @@ impl Service {
                     "read" | "flag" => {
                         mailbox
                             .change(&[&source.folder], false, async |c| {
-                                if c.mail.uid_validity(&source.folder).await? != source.validity {
-                                    return Err(Error::Invalid("mailbox generation changed"));
-                                }
+                                let (f, id, v) = (&source.folder, &source.id, source.validity);
                                 if kind == "read" {
-                                    c.mail.mark_read(&source.folder, &source.id, true).await?
+                                    c.mail.mark_read(f, id, v, true).await?
                                 } else {
-                                    c.mail
-                                        .flag_email(
-                                            &source.folder,
-                                            &source.id,
-                                            "follow-up",
-                                            &target,
-                                        )
-                                        .await?
+                                    c.mail.flag_email(f, id, v, "follow-up", &target).await?
                                 }
                                 Ok(())
                             })

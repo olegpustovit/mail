@@ -395,20 +395,43 @@ impl Mailbox {
             .get_attachment(folder, id, filename)
             .await?)
     }
-    pub async fn mark_read(&self, folder: &str, id: &str, read: bool) -> Result<()> {
+    /// The UIDVALIDITY stored with this UID. A UID Mail never stored cannot be checked.
+    pub async fn stored_validity(&self, folder: &str, id: &str) -> Result<u32> {
+        let mut validity = 0;
+        sql::latest(
+            &mut *pg::get().await?,
+            &self.owner,
+            &self.account,
+            folder,
+            id,
+            |r| validity = Doc::parse(r.data.0).map_or(0, |d| number(&d, "uidValidity")),
+        )
+        .await?;
+        if validity == 0 {
+            return Err(imap::Error::LocationChanged.into());
+        }
+        Ok(validity)
+    }
+    pub async fn mark_read(&self, folder: &str, id: &str, validity: u32, read: bool) -> Result<()> {
         self.change(&[folder], false, async |c| {
-            Ok(c.mail.mark_read(folder, id, read).await?)
+            Ok(c.mail.mark_read(folder, id, validity, read).await?)
         })
         .await
     }
-    pub async fn flag_email(&self, folder: &str, id: &str, kind: &str, color: &str) -> Result<()> {
+    pub async fn flag_email(
+        &self,
+        folder: &str,
+        id: &str,
+        validity: u32,
+        kind: &str,
+        color: &str,
+    ) -> Result<()> {
         self.change(&[folder], false, async |c| {
-            Ok(c.mail.flag_email(folder, id, kind, color).await?)
+            Ok(c.mail.flag_email(folder, id, validity, kind, color).await?)
         })
         .await
     }
-    pub async fn move_email(&self, from: &str, to: &str, id: &str) -> Result<()> {
-        let validity = self.uid_validity(from).await?;
+    pub async fn move_email(&self, from: &str, to: &str, id: &str, validity: u32) -> Result<()> {
         self.move_with_validity(
             &imap::Location {
                 folder: from.into(),
@@ -419,7 +442,13 @@ impl Mailbox {
         )
         .await
     }
-    pub async fn delete_email(&self, folder: &str, id: &str, permanent: bool) -> Result<()> {
+    pub async fn delete_email(
+        &self,
+        folder: &str,
+        id: &str,
+        validity: u32,
+        permanent: bool,
+    ) -> Result<()> {
         if !permanent {
             let trash = self
                 .s
@@ -429,10 +458,10 @@ impl Mailbox {
                 .find(|f| f.text("role") == "trash")
                 .ok_or(Error::Invalid("trash mailbox unavailable"))?
                 .text("name");
-            return self.move_email(folder, &trash, id).await;
+            return self.move_email(folder, &trash, id, validity).await;
         }
         self.change(&[folder], false, async |c| {
-            Ok(c.mail.delete_email(folder, id, true).await?)
+            Ok(c.mail.delete_email(folder, id, validity, true).await?)
         })
         .await
     }
@@ -722,10 +751,11 @@ impl Service {
                         "message changed on iCloud after this activity",
                     ));
                 }
+                let validity = live.uid_validity;
                 if yes(&before, "unread") != live.unread {
                     return Ok(c
                         .mail
-                        .mark_read(&folder, &id, !yes(&before, "unread"))
+                        .mark_read(&folder, &id, validity, !yes(&before, "unread"))
                         .await?);
                 }
                 let color = before.text("flagColor");
@@ -735,6 +765,7 @@ impl Service {
                         .flag_email(
                             &folder,
                             &id,
+                            validity,
                             if color.is_empty() {
                                 "none"
                             } else {

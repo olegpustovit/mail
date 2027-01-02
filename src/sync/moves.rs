@@ -102,7 +102,8 @@ impl Move {
                     .relocate(&self.from, &self.target, &self.marker)
                     .await?;
                 if self.kind == "unsnooze" {
-                    mail.mark_read(&self.current.folder, &self.current.id, false)
+                    let at = &self.current;
+                    mail.mark_read(&at.folder, &at.id, at.validity, false)
                         .await?;
                 }
                 if self.kind == "snooze" {
@@ -119,7 +120,8 @@ impl Move {
                     .relocate(&self.current, &self.back, &format!("{}r", self.marker))
                     .await?;
                 if self.kind == "snooze" && !self.undo {
-                    mail.mark_read(&self.current.folder, &self.current.id, false)
+                    let at = &self.current;
+                    mail.mark_read(&at.folder, &at.id, at.validity, false)
                         .await?;
                 }
                 self.state = if self.undo { "undone" } else { "awake" }.into();

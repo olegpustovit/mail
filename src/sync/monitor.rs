@@ -106,9 +106,11 @@ impl Monitor {
                 self.changed.until(|| r.started.get()).await;
                 let outcome = Box::pin(apply).await;
                 match &outcome {
+                    // A renumbered folder is refreshed before the caller sees the refusal.
                     Ok(_)
                     | Err(
-                        Error::Smtp(smtp::Error::SentCopy(_))
+                        Error::Imap(imap::Error::LocationChanged)
+                        | Error::Smtp(smtp::Error::SentCopy(_))
                         | Error::Imap(imap::Error::DraftSaved { .. }),
                     ) => {}
                     Err(_) => return outcome,
