@@ -10,10 +10,10 @@ count = ["mote/count"]
 parity = ["mote-tls/test-ca"]
 
 [dependencies]
-mote = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.2", features = ["upload", "task"] }
-mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.2", features = ["listen"] }
-mote-tls = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.2" }
-mote-mcp = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.2" }
+mote = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.5", features = ["upload", "task"] }
+mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.5", features = ["listen"] }
+mote-tls = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.5" }
+mote-mcp = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.5" }
 base64 = "0.22.1"
 charset = "0.1.3"
 data-encoding = "2.11"
@@ -32,7 +32,7 @@ subtle = "2.6.1"
 
 [dev-dependencies]
 # `mote_pg::test` gives each test a schema of its own.
-mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.2", features = ["test"] }
+mote-pg = { git = "https://github.com/olegpustovit/mote", tag = "v0.7.5", features = ["test"] }
 
 [workspace]
 

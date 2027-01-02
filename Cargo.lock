@@ -333,29 +333,29 @@ dependencies = [
 
 [[package]]
 name = "mote"
-version = "0.7.2"
-source = "git+https://github.com/olegpustovit/mote?tag=v0.7.2#ea8ab64c3fd2aacbcb6b172a40c77526f7285b41"
+version = "0.7.5"
+source = "git+https://github.com/olegpustovit/mote?tag=v0.7.5#e3f6ddc296421bdcb8a46512ecd15b308ccee40d"
 
 [[package]]
 name = "mote-mcp"
-version = "0.7.2"
-source = "git+https://github.com/olegpustovit/mote?tag=v0.7.2#ea8ab64c3fd2aacbcb6b172a40c77526f7285b41"
+version = "0.7.5"
+source = "git+https://github.com/olegpustovit/mote?tag=v0.7.5#e3f6ddc296421bdcb8a46512ecd15b308ccee40d"
 dependencies = [
  "mote",
 ]
 
 [[package]]
 name = "mote-pg"
-version = "0.7.2"
-source = "git+https://github.com/olegpustovit/mote?tag=v0.7.2#ea8ab64c3fd2aacbcb6b172a40c77526f7285b41"
+version = "0.7.5"
+source = "git+https://github.com/olegpustovit/mote?tag=v0.7.5#e3f6ddc296421bdcb8a46512ecd15b308ccee40d"
 dependencies = [
  "mote",
 ]
 
 [[package]]
 name = "mote-tls"
-version = "0.7.2"
-source = "git+https://github.com/olegpustovit/mote?tag=v0.7.2#ea8ab64c3fd2aacbcb6b172a40c77526f7285b41"
+version = "0.7.5"
+source = "git+https://github.com/olegpustovit/mote?tag=v0.7.5#e3f6ddc296421bdcb8a46512ecd15b308ccee40d"
 dependencies = [
  "mote",
  "ring",
