@@ -926,6 +926,99 @@ fn move_and_copy_retry_after_lost_replies() {
     })
 }
 
+// The server renumbers INBOX (UIDVALIDITY 42 -> 43) after Mail stored UID 1 or 7 with 42.
+const RENUMBERED: &str = "* 1 EXISTS\r\n* OK [UIDVALIDITY 43] valid\r\n";
+const ANNOUNCE: &str = "* OK [UIDVALIDITY 43] renumbered\r\n";
+fn untouched(c: &Client<Peer>) {
+    let log = wire(c);
+    for verb in [
+        "UID STORE",
+        "UID COPY",
+        "UID MOVE",
+        "UID EXPUNGE",
+        "EXPUNGE",
+    ] {
+        assert!(!log.contains(verb), "{verb} sent: {log}");
+    }
+}
+#[test]
+fn renumbered_before_each_write_changes_nothing() {
+    test(async {
+        let all = "UIDPLUS MOVE";
+        let mut c = command(&script(&[RENUMBERED]), all).await?;
+        assert!(matches!(
+            c.mark_read("INBOX", "7", 42, true).await,
+            Err(Error::LocationChanged)
+        ));
+        untouched(&c);
+        let mut c = command(&script(&[RENUMBERED]), all).await?;
+        let r = c.flag_email("INBOX", "7", 42, "follow-up", "red").await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        untouched(&c);
+        let mut c = command(&script(&[RENUMBERED]), all).await?;
+        let r = c.delete_email("INBOX", "7", 42, true).await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        untouched(&c);
+        for caps in ["MOVE UIDPLUS", "UIDPLUS"] {
+            let mut c = command(&script(&[EMPTY, RENUMBERED]), caps).await?;
+            let r = c.move_email("INBOX", "Archive", "1", 42).await;
+            assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+            untouched(&c);
+        }
+        // A validity Mail never stored is never guessed.
+        let mut c = command(&script(&[SELECT]), all).await?;
+        assert!(c.mark_read("INBOX", "7", 0, true).await.is_err());
+        untouched(&c);
+        Ok(())
+    })
+}
+#[test]
+fn renumbering_announced_while_selected_stops_the_next_command() {
+    test(async {
+        // Between the checked SELECT and the relocation marker.
+        let searched = format!("{ANNOUNCE}* SEARCH 1\r\n");
+        let mut c = command(&script(&[EMPTY, SELECT, &searched]), "UIDPLUS MOVE").await?;
+        let r = c.relocate(&source(), "Archive", MARK).await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        untouched(&c);
+        // Between \Deleted and UID EXPUNGE: the expunge is never sent.
+        let mut c = command(&script(&[SELECT, ANNOUNCE]), "UIDPLUS").await?;
+        let r = c.delete_email("INBOX", "7", 42, true).await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        assert!(!wire(&c).contains("EXPUNGE"));
+        // Between clearing the old flag colour and setting the new one.
+        let mut c = command(&script(&[SELECT, ANNOUNCE]), "UIDPLUS").await?;
+        let r = c.flag_email("INBOX", "7", 42, "follow-up", "red").await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        assert_eq!(wire(&c).matches("UID STORE").count(), 1);
+        Ok(())
+    })
+}
+#[test]
+fn renumbered_during_reconnect_stops_resumed_relocation() {
+    test(async {
+        // The COPY reply is lost with the connection; the folder is renumbered meanwhile.
+        let marked = "* 1 FETCH (UID 1 FLAGS (\\Seen $terminalmail_unique_test))\r\n";
+        let mut c = command(
+            &script(&[EMPTY, SELECT, "* SEARCH 1\r\n", "", marked]),
+            "UIDPLUS",
+        )
+        .await?;
+        assert!(c.relocate(&source(), "Archive", MARK).await.is_err());
+        assert!(c.closed());
+        let mut c = command(&script(&[EMPTY, RENUMBERED]), "UIDPLUS").await?;
+        let r = c.relocate(&source(), "Archive", MARK).await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        untouched(&c);
+        // A resumed unsnooze marks the moved copy unread only in its own generation.
+        let mut c = command(&script(&[RENUMBERED]), "UIDPLUS").await?;
+        let r = c.mark_read("INBOX", "1", 42, false).await;
+        assert!(matches!(r, Err(Error::LocationChanged)), "{r:?}");
+        untouched(&c);
+        Ok(())
+    })
+}
+
 #[test]
 fn keywordless_junk_and_copyuid_proof_before_expunge() {
     test(async {
